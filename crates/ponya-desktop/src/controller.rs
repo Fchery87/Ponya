@@ -1656,13 +1656,8 @@ mod tests {
                 .unwrap()
                 .events
                 .len(),
-            before.turns.len() * 0
-                + controller
-                    .core
-                    .history_sync(receipt.task_id, 0, 50)
-                    .unwrap()
-                    .events
-                    .len()
+            events_before,
+            "cancel leaves history untouched"
         );
 
         controller.open_privacy().unwrap();
