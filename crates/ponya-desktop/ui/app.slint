@@ -37,6 +37,10 @@ export global AppData {
     in-out property <string> path;
     in-out property <bool> can-stop;
     in-out property <bool> can-reconcile;
+    in-out property <bool> privacy-open;
+    in-out property <string> privacy-title;
+    in-out property <string> privacy-summary;
+    in-out property <bool> privacy-can-confirm;
     in-out property <bool> new-output;
     in-out property <bool> sidebar-visible: true;
     in-out property <string> overview;
@@ -56,6 +60,9 @@ export global Logic {
     callback effort-click();
     callback path-click();
     callback reconcile();
+    callback open-privacy();
+    callback confirm-privacy();
+    callback cancel-privacy();
     callback jump-latest();
     callback filter-changed(string);
 }
@@ -286,6 +293,10 @@ export component AppWindow inherits Window {
                     Text { text: "/"; color: #515b70; font-size: 13px; vertical-alignment: center; }
                     Text { text: AppData.title; color: #f0f0f2; font-size: 14px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                     HeaderButton {
+                        label: "History";
+                        clicked => { Logic.open-privacy(); }
+                    }
+                    HeaderButton {
                         label: "Check status";
                         shown: AppData.can-reconcile;
                         clicked => { Logic.reconcile(); }
@@ -491,5 +502,32 @@ export component AppWindow inherits Window {
         width: min(285px, root.width * 0.86);
         height: 100%;
         Sidebar { width: 100%; height: 100%; }
+    }
+    if AppData.privacy-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #060810a8;
+        Rectangle {
+            width: min(500px, root.width * 0.88);
+            height: 300px;
+            background: #181e2a;
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: #ffffff26;
+            VerticalLayout {
+                padding: 22px;
+                spacing: 14px;
+                Text { text: AppData.privacy-title; color: #f0f0f2; font-size: 18px; font-weight: 600; }
+                Text { text: AppData.privacy-summary; color: #d5d9e3; font-size: 13px; wrap: word-wrap; vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Rectangle { horizontal-stretch: 1; }
+                    ActionButton { label: "Cancel"; clicked => { Logic.cancel-privacy(); } }
+                    ActionButton { label: "Confirm local change"; primary: true; available: AppData.privacy-can-confirm; clicked => { Logic.confirm-privacy(); } }
+                }
+            }
+        }
     }
 }

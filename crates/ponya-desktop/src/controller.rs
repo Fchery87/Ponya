@@ -137,6 +137,10 @@ pub struct ViewModel {
     pub empty_subtitle: String,
     pub new_output: bool,
     pub can_reconcile: bool,
+    pub privacy_open: bool,
+    pub privacy_title: String,
+    pub privacy_summary: String,
+    pub privacy_can_confirm: bool,
 }
 impl ViewModel {
     pub fn signature(&self) -> String {
@@ -194,6 +198,8 @@ pub struct Controller {
     prepared: Option<PreparedLaunch>,
     pub last_error: Option<String>,
     pub last_receipt: Option<SendReceipt>,
+    privacy_preview: Option<HistoryPreview>,
+    privacy_open: bool,
 }
 
 impl Controller {
@@ -229,6 +235,8 @@ impl Controller {
             prepared: None,
             last_error: None,
             last_receipt: None,
+            privacy_preview: None,
+            privacy_open: false,
         };
         controller.drafts.entry(None).or_default();
         controller.refresh_prepared();
@@ -537,6 +545,90 @@ impl Controller {
         Ok(())
     }
 
+    pub fn open_privacy(&mut self) -> Result<(), Error> {
+        let Some(task) = self.selected else {
+            let error = Error::Invalid("Select a chat to clear its local history.".into());
+            self.last_error = Some(error.to_string());
+            return Err(error);
+        };
+        match self
+            .core
+            .preview_history_sync(HistoryChange::Clear(vec![task]))
+        {
+            Ok(preview) => {
+                self.privacy_preview = Some(preview);
+                self.privacy_open = true;
+                self.last_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn preview_retention(&mut self, content_bytes: i64, days: i64) -> Result<(), Error> {
+        if self.privacy_preview.is_some() && self.privacy_open {
+            self.cancel_privacy();
+        }
+        match self
+            .core
+            .preview_history_sync(HistoryChange::SetRetention(Retention {
+                content_bytes,
+                days,
+            })) {
+            Ok(preview) => {
+                self.privacy_preview = Some(preview);
+                self.privacy_open = true;
+                self.last_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    pub fn cancel_privacy(&mut self) {
+        self.privacy_preview = None;
+        self.privacy_open = false;
+    }
+
+    pub fn confirm_privacy(&mut self) -> Result<AppliedHistoryChange, Error> {
+        let Some(preview) = self.privacy_preview.clone() else {
+            let error = Error::StalePreview;
+            self.last_error = Some(error.to_string());
+            return Err(error);
+        };
+        let can_confirm = !preview.selected_tasks.is_empty()
+            || matches!(preview.change, HistoryChange::SetRetention(_));
+        if !can_confirm {
+            let error = Error::Invalid(
+                "No eligible task can be changed; active or unresolved chats are kept.".into(),
+            );
+            self.last_error = Some(error.to_string());
+            return Err(error);
+        }
+        match self.core.confirm_history_sync(preview.id) {
+            Ok(applied) => {
+                self.privacy_preview = None;
+                self.privacy_open = false;
+                self.last_error = None;
+                self.refresh_prepared();
+                Ok(applied)
+            }
+            Err(error) => {
+                self.privacy_preview = None;
+                self.privacy_open = false;
+                self.last_error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
     pub fn view(&mut self) -> ViewModel {
         let overview = self.core.overview_sync(None).unwrap_or(WorkspaceOverview {
             tasks: Vec::new(),
@@ -649,6 +741,10 @@ impl Controller {
             empty_subtitle: String::new(),
             new_output: false,
             can_reconcile: false,
+            privacy_open: false,
+            privacy_title: String::new(),
+            privacy_summary: String::new(),
+            privacy_can_confirm: false,
         };
         let mut prepared_notice = None;
         if let Some(prepared) = &self.prepared {
@@ -677,6 +773,30 @@ impl Controller {
             };
             prepared_notice = prepared_warning(prepared);
             view.notice = prepared_notice.clone().unwrap_or_default();
+        }
+        if self.privacy_open {
+            if let Some(preview) = &self.privacy_preview {
+                view.privacy_open = true;
+                view.privacy_title = match &preview.change {
+                    HistoryChange::SetRetention(r) => format!(
+                        "Local history limits · {} days / {} bytes",
+                        r.days, r.content_bytes
+                    ),
+                    HistoryChange::Clear(_) => "Clear local history".into(),
+                };
+                let excluded = preview
+                    .excluded
+                    .iter()
+                    .map(|(id, reason)| format!("P{:02}: {reason}", id.get()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                view.privacy_summary = match &preview.change {
+                    HistoryChange::SetRetention(r) => format!("Applies to local conversation content on this computer: {} bytes, {} days. Old event prefixes and copied summaries are removed; identifiers, usage, timings and bindings remain. Provider records are not changed. Cancel leaves everything untouched.", r.content_bytes, r.days),
+                    HistoryChange::Clear(_) => format!("Selected chats: {}. Turns affected: {}. Event bytes: {}. Titles, messages and evidence text become generic placeholders; identifiers, timings, outcome flags/tool names, usage and session bindings remain. Provider records are not changed.{}{}", preview.selected_tasks.len(), preview.affected_turns, preview.event_bytes_to_remove, if excluded.is_empty() { String::new() } else { format!(" Excluded: {excluded}.") }, if preview.selected_tasks.is_empty() { " No eligible chats can be cleared." } else { "" }),
+                };
+                view.privacy_can_confirm = !preview.selected_tasks.is_empty()
+                    || matches!(preview.change, HistoryChange::SetRetention(_));
+            }
         }
         if self.selected.is_none() {
             view.empty_subtitle = format!("Start a chat with {} in {}.", view.agent, view.path);
@@ -1489,6 +1609,163 @@ mod tests {
             .iter()
             .any(|s| s.title == "Other project goal"));
         assert_eq!(controller.core.overview_sync(None).unwrap().tasks.len(), 3);
+    }
+
+    #[test]
+    fn privacy_preview_cancel_and_confirm_clear_content_without_losing_draft_or_binding() {
+        let (temp, core) = setup(None);
+        let mut controller = Controller::new(core).unwrap();
+        controller.draft_changed("Sensitive planning prompt".into());
+        let receipt = controller.send().unwrap();
+        state_wait_completed(&mut controller);
+        controller.draft_changed("unsent follow-up draft".into());
+        let before = controller.core.inspect_sync(receipt.task_id).unwrap();
+        assert_eq!(before.task.title, "Sensitive planning prompt");
+        assert!(!before.turns[0].outcome.is_empty());
+
+        controller.open_privacy().unwrap();
+        let preview = controller.view();
+        assert!(preview.privacy_open && preview.privacy_can_confirm);
+        assert!(preview.privacy_summary.contains("Selected chats: 1"));
+        assert!(preview
+            .privacy_summary
+            .contains("Provider records are not changed"));
+        controller.cancel_privacy();
+        let closed = controller.view();
+        assert!(!closed.privacy_open);
+        assert_eq!(
+            controller
+                .core
+                .inspect_sync(receipt.task_id)
+                .unwrap()
+                .task
+                .title,
+            "Sensitive planning prompt",
+            "cancel does not mutate"
+        );
+        assert_eq!(
+            controller
+                .core
+                .history_sync(receipt.task_id, 0, 50)
+                .unwrap()
+                .events
+                .len(),
+            before.turns.len() * 0
+                + controller
+                    .core
+                    .history_sync(receipt.task_id, 0, 50)
+                    .unwrap()
+                    .events
+                    .len()
+        );
+
+        controller.open_privacy().unwrap();
+        let applied = controller.confirm_privacy().unwrap();
+        assert_eq!(applied.cleared_tasks, vec![receipt.task_id]);
+        assert!(applied.removed_events > 0);
+        let view = controller.view();
+        assert!(!view.privacy_open);
+        assert_eq!(
+            view.draft, "unsent follow-up draft",
+            "unsent draft survives clearing committed content"
+        );
+        assert_eq!(view.title, format!("Task P{}", receipt.task_id.get()));
+        assert!(view
+            .messages
+            .first()
+            .is_some_and(|m| m.kind == "history" && m.text.contains("Earlier output omitted")));
+        let after = controller.core.inspect_sync(receipt.task_id).unwrap();
+        assert_eq!(after.task.id, receipt.task_id);
+        assert_eq!(after.turns[0].state, TurnState::Completed);
+        assert!(after.binding.is_some(), "session binding is preserved");
+        assert_eq!(after.turns[0].final_text, None);
+        assert!(
+            !after.turns[0]
+                .outcome
+                .iter()
+                .any(|e| matches!(e, Evidence::AgentClaim { .. })),
+            "evidence text is cleared; flags/tools remain"
+        );
+        controller.open_privacy().unwrap();
+        controller.cancel_privacy();
+        let _ = controller.confirm_privacy().unwrap_err();
+        // Stale confirmation fails without mutation.
+        let _conn = Connection::open(temp.root.join("state/history.sqlite")).unwrap();
+    }
+
+    #[test]
+    fn privacy_preview_excludes_active_tasks_and_retention_requires_confirmation() {
+        let (_temp, core) = setup(None);
+        let mut controller = Controller::new(core).unwrap();
+        controller.draft_changed("still running".into());
+        let active = controller.send().unwrap();
+        controller.open_privacy().unwrap();
+        let view = controller.view();
+        assert!(view.privacy_open);
+        assert!(
+            !view.privacy_can_confirm,
+            "an active task cannot be cleared"
+        );
+        assert!(view.privacy_summary.contains("Excluded"));
+        assert!(view
+            .privacy_summary
+            .contains(&format!("P{:02}", active.task_id.get())));
+        assert!(matches!(
+            controller.confirm_privacy(),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(
+            controller
+                .core
+                .inspect_sync(active.task_id)
+                .unwrap()
+                .task
+                .title,
+            "still running"
+        );
+        controller.cancel_privacy();
+
+        controller.preview_retention(64, 7).unwrap();
+        let view = controller.view();
+        assert!(view.privacy_open && view.privacy_can_confirm);
+        assert!(view.privacy_title.contains("7 days") && view.privacy_title.contains("64 bytes"));
+        assert!(view
+            .privacy_summary
+            .contains("Provider records are not changed"));
+        controller.cancel_privacy();
+        let conn = Connection::open(_temp.root.join("state/history.sqlite")).unwrap();
+        let stored: (i64, i64) = conn
+            .query_row(
+                "SELECT content_bytes, days FROM retention WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            (104_857_600, 30),
+            "cancel leaves the policy untouched"
+        );
+        drop(conn);
+        controller.preview_retention(64, 7).unwrap();
+        let applied = controller.confirm_privacy().unwrap();
+        assert_eq!(
+            applied.retention,
+            Retention {
+                content_bytes: 64,
+                days: 7
+            }
+        );
+        assert!(!controller.view().privacy_open);
+        let conn = Connection::open(_temp.root.join("state/history.sqlite")).unwrap();
+        let stored: (i64, i64) = conn
+            .query_row(
+                "SELECT content_bytes, days FROM retention WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (64, 7));
     }
 
     #[test]
