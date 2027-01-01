@@ -3,7 +3,7 @@
 //! in later tickets.
 
 use crate::adapter::{
-    Adapter, AgentHandle, ConnectTarget, ControlResult, Observation, RequestResolution,
+    Adapter, AgentHandle, CheckResult, ConnectTarget, ControlResult, Observation, RequestResolution,
 };
 use crate::api::{BoxFuture, CoreApi, CoreEvent, Error, Subscription, Target};
 use crate::model::{
@@ -893,10 +893,13 @@ impl Core {
                 let stopping = store.read(|conn| fetch_turn(conn, turn_id))?.0;
                 drop(store);
                 self.publish(CoreEvent::TaskChanged(task_id));
-                let core = self.clone();
+                let weak = Arc::downgrade(&self.inner);
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(10_000));
-                    let _ = core.tick_deadlines_sync();
+                    if let Some(inner) = weak.upgrade() {
+                        let core = Core { inner };
+                        let _ = core.tick_deadlines_sync();
+                    }
                 });
                 Ok(stopping)
             }
@@ -959,6 +962,138 @@ impl Core {
             .lock()
             .map_err(|_| Error::Store("handle map poisoned".into()))?;
         Ok(handles.get(&(task, turn)).cloned())
+    }
+
+    pub fn reconcile_sync(&self, task_id: TaskId, turn_id: TurnId) -> Result<Turn, Error> {
+        let (task, binding, turn) = {
+            let store = self.lock_store()?;
+            store
+                .read(|conn| {
+                    let task = fetch_task(conn, task_id)?;
+                    let turn = fetch_turn(conn, turn_id)?;
+                    if turn.task_id != task_id {
+                        return Err(Error::Missing);
+                    }
+                    let binding = fetch_binding(conn, task_id)?;
+                    Ok((task, binding, turn))
+                })?
+                .0
+        };
+        if turn.state.is_terminal() {
+            return Ok(turn);
+        }
+        if !matches!(turn.state, TurnState::Unknown | TurnState::Stopping) {
+            return Err(Error::StaleTurn);
+        }
+        let Some(binding) = binding else {
+            return Err(Error::ResumeUnavailable("no session binding exists".into()));
+        };
+        let preset = self.preset(task.preset.as_str()).map_err(|_| {
+            Error::ResumeUnavailable("the task preset is no longer configured".into())
+        })?;
+        let adapter = self.adapter(preset.adapter.as_str())?;
+        let now = self.now_ms();
+        match adapter.check(&preset, &binding, &turn) {
+            CheckResult::Inconclusive => Ok(turn),
+            CheckResult::Terminal {
+                state,
+                text,
+                reason,
+            } => {
+                self.apply_observation(
+                    task_id,
+                    turn_id,
+                    Observation::Terminal {
+                        state,
+                        text,
+                        reason,
+                    },
+                )?;
+                self.read_turn(task_id, turn_id)
+            }
+            CheckResult::InactiveWithoutResult => {
+                let mut store = self.lock_store()?;
+                let (_, revision) = store.read(|_| Ok(()))?;
+                let mut changed = None;
+                store.commit(revision, |tx| {
+                    let old = fetch_turn(tx, turn_id)?;
+                    let mut outcome = old.outcome.clone();
+                    outcome.insert(Evidence::Unverified);
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "core", "state", "Interrupted", false)?;
+                    let evidence_json = serde_json::to_string(&outcome).unwrap_or_else(|_| "[]".into());
+                    let elapsed = if old.last_live_at > old.started_at { old.last_live_at - old.started_at } else { 0 };
+                    tx.execute(
+                        "UPDATE turns SET state = 'interrupted', ended_at = ?1, elapsed_ms = ?2, partial = 1, current = 'Interrupted', evidence_json = ?3, evidence_origin_seq = ?4, evidence_origin_at = ?5 WHERE id = ?6",
+                        params![now, elapsed, evidence_json, seq, now, turn_id.get()],
+                    ).map_err(project_error)?;
+                    tx.execute("DELETE FROM requests WHERE turn_id = ?1", params![turn_id.get()]).map_err(project_error)?;
+                    changed = fetch_event(tx, task_id, seq).ok();
+                    Ok(())
+                })?;
+                drop(store);
+                if let Some(event) = changed {
+                    self.publish_event(task_id, &event);
+                    self.publish(CoreEvent::TaskChanged(task_id));
+                }
+                self.read_turn(task_id, turn_id)
+            }
+            CheckResult::VerifiedLive {
+                waiting,
+                note,
+                handle,
+            } => {
+                let mut store = self.lock_store()?;
+                let (_, revision) = store.read(|_| Ok(()))?;
+                let mut changed = None;
+                store.commit(revision, |tx| {
+                    let old = fetch_turn(tx, turn_id)?;
+                    let state = if old.stop_requested_at.is_some() {
+                        TurnState::Stopping
+                    } else if waiting {
+                        TurnState::WaitingOnYou
+                    } else {
+                        TurnState::Running
+                    };
+                    let current = sanitize_summary(note.as_deref().unwrap_or(if waiting { "Waiting on you" } else { "Verified live" })).text;
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "core", "state", "Status verified live", false)?;
+                    tx.execute(
+                        "UPDATE turns SET state = ?1, current = ?2, current_origin_seq = ?3, current_origin_at = ?4, last_live_at = ?5, elapsed_ms = CASE WHEN ?5 > started_at THEN ?5 - started_at ELSE 0 END, partial = CASE WHEN ?1 = 'running' OR ?1 = 'waiting-on-you' THEN 0 ELSE partial END, ended_at = NULL WHERE id = ?6",
+                        params![state.as_str(), current, seq, now, now, turn_id.get()],
+                    ).map_err(project_error)?;
+                    if old.stop_requested_at.is_none() || handle.is_some() {
+                        tx.execute("UPDATE turns SET partial = 0 WHERE id = ?1 AND state IN ('running','waiting-on-you')", params![turn_id.get()]).map_err(project_error)?;
+                    }
+                    changed = fetch_event(tx, task_id, seq).ok();
+                    Ok(())
+                })?;
+                if let Some(handle) = handle {
+                    self.inner
+                        .handles
+                        .lock()
+                        .map_err(|_| Error::Store("handle map poisoned".into()))?
+                        .insert((task_id, turn_id), handle);
+                }
+                drop(store);
+                if let Some(event) = changed {
+                    self.publish_event(task_id, &event);
+                    self.publish(CoreEvent::TaskChanged(task_id));
+                }
+                self.read_turn(task_id, turn_id)
+            }
+        }
+    }
+
+    fn read_turn(&self, task_id: TaskId, turn_id: TurnId) -> Result<Turn, Error> {
+        let store = self.lock_store()?;
+        store
+            .read(|conn| {
+                let turn = fetch_turn(conn, turn_id)?;
+                if turn.task_id != task_id {
+                    return Err(Error::Missing);
+                }
+                Ok(turn)
+            })
+            .map(|(turn, _)| turn)
     }
 
     pub fn history_sync(&self, task: TaskId, after: i64, limit: u16) -> Result<HistoryPage, Error> {
@@ -1675,8 +1810,8 @@ impl CoreApi for Core {
     fn stop(&self, task: TaskId, turn: TurnId) -> BoxFuture<'_, Result<Turn, Error>> {
         Box::pin(async move { self.stop_sync(task, turn) })
     }
-    fn reconcile(&self, _task: TaskId, _turn: TurnId) -> BoxFuture<'_, Result<Turn, Error>> {
-        unavailable()
+    fn reconcile(&self, task: TaskId, turn: TurnId) -> BoxFuture<'_, Result<Turn, Error>> {
+        Box::pin(async move { self.reconcile_sync(task, turn) })
     }
     fn preview_history(
         &self,
