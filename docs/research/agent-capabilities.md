@@ -55,3 +55,7 @@ Use sanitized fixtures for automated tests. Keep live provider checks separate. 
 - ACP: [session setup and replay](https://agentclientprotocol.com/protocol/session-setup), [turns, updates, usage and cancellation](https://agentclientprotocol.com/protocol/prompt-turn).
 - OpenCode V2: [ACP](https://opencode.ai/docs/cli/acp/), [shared service](https://opencode.ai/docs/cli/), [CLI commands](https://opencode.ai/docs/cli/commands/).
 - Google Antigravity: [ACP](https://antigravity.google/docs/ide/extensions/acp/), [headless permissions, JSON and status](https://antigravity.google/docs/cli/headless/), [CLI options](https://antigravity.google/docs/cli/reference/), [Agent View](https://antigravity.google/docs/cli/agent-view/).
+
+## Fixture validation notes (tickets 20–22)
+
+The ACP adapter passed scripted-peer tests for initialize, `session/new`, exact `session/resume`, prompt-id correlated notifications, permission cancellation (`cancelled` only), bounded malformed/oversized frames, authentication errors and read-only `check()`. OpenCode-specific fixtures cover grouped model IDs, model-dependent effort, context usage, per-turn tokens and session-with-children cost scope. These are fixture results, **not** live provider validation. Shared service survival, actual authentication/usage shapes, real cancellation timing and effective model/effort selection still require separately authorized live checks on each installed version. Unrecognized capabilities remain disabled; no live model prompt was sent by the implementation work.

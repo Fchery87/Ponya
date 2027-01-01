@@ -83,7 +83,7 @@ impl Core {
         Self::open_with_registry(
             state_dir,
             default_presets(),
-            Vec::new(),
+            crate::default_adapters(),
             Arc::new(SystemClock),
         )
     }
