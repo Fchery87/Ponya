@@ -7,7 +7,7 @@ Covers: Shared prerequisite; delivery criteria are assigned to the dependent tic
 Builds: Project, Preset, Task, Binding, Turn, Request, Event, Usage, Retention; API and adapter signatures; INV-1–8
 Blocked by: none
 Size: medium
-Check: exit 0 at 43879cc (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
+Check: exit 0 at 6fc9162 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
