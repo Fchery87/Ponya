@@ -572,17 +572,13 @@ fn run_trial(
     {
         let mut st = state.borrow_mut();
         if let Some(s) = st.sessions.iter_mut().find(|s| s.id == selected_id) {
-            let mut next = s.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
-            for i in 0..10_000 {
-                let line = format!(
-                    "{i:05} · read /work/notes/src/module_{}.rs · searching references",
-                    i % 137
-                );
+            let next = s.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+            for (id, i) in (next..).zip(0..10_000) {
+                let line = history_line(i);
                 lines.push_str(&line);
                 lines.push('\n');
                 s.messages
-                    .push(msg(next, "history", "", &line, "", false, ""));
-                next += 1;
+                    .push(msg(id, "history", "", &line, "", false, ""));
             }
         }
     }
