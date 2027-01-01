@@ -5,7 +5,7 @@ use ponya_core::adapter::{
 };
 use ponya_core::api::{BoxFuture, CoreApi, Error, Subscription, Target};
 use ponya_core::model::*;
-use ponya_core::store::{migrate, Store};
+use ponya_core::store::{migrate, Store, SCHEMA_VERSION};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -54,7 +54,7 @@ fn seed_turn(conn: &Connection, task: TaskId, submission: Uuid, state: &str) -> 
 #[test]
 fn schema_v1_round_trips_domain_records() {
     let store = Store::open_in_memory().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     let conn = fresh();
     let project = seed_project(&conn);
     let task = seed_task(&conn, project, "opencode");
