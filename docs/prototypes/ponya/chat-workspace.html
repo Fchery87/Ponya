@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ponya · Chat workspace</title>
+<style>
+:root{color-scheme:dark;--ink:#0e1118;--rail:#141925;--panel:#1a1f2c;--line:#ffffff16;--type:#f0f0f2;--text:#d5d9e3;--dim:#a1aabc;--gold:#f2c984;--mint:#83d9b2;--rose:#ff9a94;--sky:#96bbff;--mono:'SFMono-Regular',Consolas,'Liberation Mono',monospace}
+*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#485064 transparent}
+body{margin:0;font:14px/1.5 Inter,'Segoe UI',system-ui,sans-serif;color:var(--type);-webkit-font-smoothing:antialiased}
+button,input,textarea,select{font:inherit;color:inherit;background:none;border:0;padding:0;min-width:0}
+button,summary,select{cursor:pointer}button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:30px;border-radius:7px;transition:background .15s,color .15s}
+button:hover:enabled,summary:hover{background:#ffffff0b;color:white}button:active:enabled{transform:translateY(1px)}button:disabled{cursor:default}
+button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--gold);outline-offset:-2px}
+button svg,span svg,.row svg{flex:none}svg{display:block}b,strong{font-weight:600}small{font-size:12px}kbd,code,pre{font:13px/1.6 var(--mono)}kbd{font-size:11px}
+[hidden],:empty:is(#notice,#risk,#error){display:none!important}.row{display:flex;align-items:center;gap:8px;min-width:0}.grow{flex:1;min-width:0}.end{margin-left:auto}.trim{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0}.muted{color:var(--dim)}.gold{color:var(--gold)}.mint{color:var(--mint)}.rose{color:var(--rose)}.sky{color:var(--sky)}.icon{width:32px;height:32px;flex:none;color:var(--dim)}.icon:hover{color:var(--type)}
+#workspace{height:840px;display:flex;isolation:isolate;position:relative;overflow:hidden}
+#rail{background:linear-gradient(155deg,#1d2434 0%,var(--rail) 32%,#101623);width:clamp(258px,21.5%,326px);display:flex;flex-direction:column;border-right:1px solid var(--line);z-index:2;flex:none}
+.brand{height:77px;flex:none;gap:10px;padding:0 18px}.brand small{font:500 11px system-ui;letter-spacing:.03em;color:var(--dim);border:1px solid var(--line);padding:2px 6px;border-radius:5px}
+#mark{display:flex;align-items:center;gap:10px;width:144px;flex:none}#mark .crest{width:34px;height:34px}#mark .word{width:100px;height:auto}
+@media(min-width:661px) and (max-width:1060px){#mark{width:120px;gap:8px}#mark .crest{width:28px;height:28px}#mark .word{width:84px}}
+@media(max-width:350px){#mark{width:124px;gap:8px}#mark .crest{width:30px;height:30px}#mark .word{width:86px}}
+.launch{padding:0 15px 11px}.primary{background:linear-gradient(105deg,#ffdaa0,#edbf78);color:#251c12;font-weight:600;padding:9px 13px}.primary:hover:enabled{background:#ffdfaa;color:#251c12}.launch .primary{width:100%;height:39px;justify-content:start;gap:9px;border-radius:9px}.primary kbd{opacity:.73}.search{margin-top:9px;padding:0 12px;height:36px;color:var(--dim);gap:10px}.search input{width:100%;color:var(--type);outline:0}.search:focus-within{box-shadow:inset 0 0 0 1px var(--gold);border-radius:8px}.search:focus-within kbd{display:none}::placeholder{color:var(--dim);opacity:1}
+#sessions{padding:0 10px 4px;overflow:auto;min-height:140px}.project+.project{margin-top:15px}.project-head{color:#c3cada;font-size:13px;padding:0 3px 4px 8px}.project-head button:first-child{justify-content:flex-start;padding:0 5px;font-weight:600}.project-head .icon{height:30px;width:30px}.thread{width:100%;display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:3px 9px;justify-items:start;text-align:left;padding:9px 11px;color:var(--text);border:1px solid transparent;border-radius:9px;margin:2px 0}.thread[aria-current=true]{background:linear-gradient(104deg,#f6c7841b,#f6c7840b);border-color:#f6c78436;color:#fff4df}.thread b{font-size:13px;font-weight:520;max-width:100%}.thread small{grid-column:2/-1;max-width:100%;line-height:1.45}.age{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}.thread .gold,.thread .rose{white-space:normal;overflow-wrap:anywhere}.scenery{flex:1;min-height:0;position:relative;overflow:hidden;pointer-events:none}.scenery svg{position:absolute;bottom:0;width:100%;height:auto;max-height:100%}
+#overview{border-radius:0;border-top:1px solid var(--line);background:#101622;flex:none;width:100%;height:54px;padding:0 19px;font-size:12px;color:#c4ccde;gap:8px}#overview:hover{background:#202737}.compact-new{display:none}
+main{flex:1;min-width:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;background:radial-gradient(ellipse at 40% -50%,#191e2a,transparent 71%),var(--ink)}
+header{border-bottom:1px solid var(--line);padding:0 20px;height:57px;gap:12px!important;font-size:13px}header b{font-size:14px}header .icon{margin-left:-5px}.crumb{color:var(--dim)}#rail[hidden]+main #reveal{display:inline-flex}#reveal{display:none}.reading{min-height:0;position:relative}#log{height:100%;overflow:auto;overscroll-behavior:contain;overflow-anchor:none;outline-offset:-3px}
+.measure{width:min(86%,760px);margin-inline:auto}.conversation{padding:31px 0 18px;line-height:1.65;color:var(--text);font-size:15px;overflow-wrap:anywhere}
+.bubble{width:fit-content;max-width:80%;background:#242d40;border:1px solid #97b5fa1a;color:#ecf0fb;white-space:pre-wrap;border-radius:16px 16px 4px 16px;margin-left:auto;padding:11px 17px;line-height:1.58}
+.answer{margin-top:23px}.turn+.turn{margin-top:30px}.sender{display:flex;align-items:center;gap:9px;font-size:14px;color:var(--type)}.sender time{font-size:12px;color:var(--dim);margin-left:3px}.avatar{display:grid;place-items:center;width:25px;height:25px;border:1px solid #ffffff24;background:#262c39;border-radius:8px;color:#f0f0f3}.avatar.agy{color:var(--sky)}.message{padding-left:34px}.message p{margin:8px 0;white-space:pre-wrap}.message strong{color:var(--type)}.message p code{color:#eed6af;background:#eab97a12;border-radius:4px;padding:2px 5px}.tools{margin:8px 0;font-size:13px;color:var(--dim)}summary{display:flex;align-items:center;gap:7px;list-style:none;padding:3px 4px 3px 0;width:fit-content;border-radius:5px;min-height:27px}summary::-webkit-details-marker{display:none}details[open] summary svg:last-child{transform:rotate(90deg)}.tools pre{white-space:pre-wrap;border-left:1px solid #485569;margin:7px 0 12px;padding:2px 14px}
+.diff{border:1px solid #ffffff1a;border-radius:10px;background:#121722;overflow:hidden;margin:13px 0}.diff .bar{background:#ffffff04;border-bottom:1px solid var(--line);color:#c6cddd;height:39px;padding:0 9px 0 14px;gap:10px}.diff pre{overflow:auto;margin:0;padding:9px 0;color:#cbd2e5}.diff pre span{display:block;padding:1px 14px;min-width:max-content}.diff i{font-style:normal;color:var(--dim);padding-right:17px;user-select:none}.diff .minus{background:#ff786d10;color:#ffaba5}.diff .plus{background:#36be7e18;color:#9be6bf}.diff small{font-family:var(--mono)}.copy{color:var(--dim);font-size:12px;padding:0 6px}.tests{font-size:13px;gap:7px}.tests .mint{font-weight:550}.tests code{font-size:12px}
+#jump{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);background:var(--panel);box-shadow:0 6px 20px #0005;border:1px solid #ffffff24;font-size:12px;padding:5px 12px;white-space:nowrap}
+.dock{padding-bottom:14px;width:min(89%,800px);margin:auto;min-width:0}.status,.foot{color:var(--dim);font-size:12px;padding:0 5px;min-height:34px}.status{gap:7px}#usage{font-size:12px;padding:0 4px}.foot{padding-top:6px;flex-wrap:wrap;gap:2px 9px}.foot button{font-size:12px;max-width:100%;text-align:left;justify-content:start}.foot .end{color:#969fb1}.composer{background:linear-gradient(130deg,#1c2331,#181d28);border:1px solid #414a5d;border-radius:17px;box-shadow:0 12px 30px #0002,inset 0 1px #ffffff07;padding:14px 14px 11px;transition:border-color .15s}.composer:focus-within{border-color:#cba872;box-shadow:0 0 0 3px #f4c9850b}.composer textarea{resize:none;display:block;width:100%;font-size:15px;line-height:1.55;min-height:52px;max-height:121px;outline:none;padding:0 3px}.controls{gap:3px;flex-wrap:wrap}.choice,.agent{font-size:13px;font-weight:500;gap:6px;padding:0 7px;display:inline-flex;align-items:center}.choice{color:#c9cfe0}.choice svg:last-child{color:var(--dim)}.agent{color:#e4e6ed}.agent+.choice{border-left:1px solid #ffffff1f;border-radius:0 6px 6px 0;padding-left:12px}.choice:disabled{color:var(--dim)}#submit{height:35px;min-width:35px;padding:0 7px;border-radius:11px;background:var(--gold);color:#221c13}#submit:hover{background:#ffda99}#submit.stop{background:#ff9a9417;color:var(--rose);padding:0 12px}#submit:disabled{background:#ffffff0c;color:var(--dim)}
+#notice,#risk,#error,.caution{font-size:13px;line-height:1.55;color:var(--gold);padding:8px 12px;border-left:2px solid #e8b66d99;background:#ffce8810;margin:6px 0;overflow-wrap:anywhere}#notice{max-height:96px;overflow:auto}#risk{max-height:80px;overflow:auto}#error{border-color:var(--rose);color:var(--rose)}#notice button{padding:0 8px;text-decoration:underline}.empty{text-align:center;margin:80px auto 0;color:var(--dim);max-width:420px}.empty svg{margin:auto;color:var(--gold)}h1{font:500 32px Georgia,serif;color:#fff3dc;margin:10px 0 8px}.empty button{padding:4px 12px;color:var(--type);font-size:13px;border:1px solid var(--line);margin:4px}.empty p{margin:0 0 20px;font-size:14px}
+dialog{width:min(460px,94%);margin:auto;border:1px solid #ffffff20;background:#181e2a;color:var(--type);box-shadow:0 20px 70px #0006;padding:20px;border-radius:16px;max-height:90%;overflow:auto;overflow-wrap:anywhere}dialog::backdrop{background:#06081099;backdrop-filter:blur(4px)}h2{font-size:17px;letter-spacing:-.3px;margin:0}dialog h3{margin:20px 0 8px;font-size:14px}dialog p{font-size:13px;color:var(--dim)}dialog .option{width:100%;padding:10px;text-align:left;justify-content:start;border-bottom:1px solid var(--line);gap:12px}dialog .option b,dialog .option small{display:block}dialog .option small{color:var(--dim);margin-top:3px}dialog .row:first-child{margin-bottom:12px}dl{font-size:13px;margin:0}dl div{display:grid;grid-template-columns:36% 1fr;padding:8px 0;border-bottom:1px solid var(--line)}dd{margin:0}dt{color:var(--dim)}dialog .plain{background:#ffffff0b;padding:6px 10px;margin:5px 0;font-size:13px}dialog label{display:block;font-size:13px;color:var(--dim);margin:12px 0}dialog select,dialog input{padding:8px;background:var(--ink);border:1px solid var(--line);border-radius:6px;color:var(--type);width:100%;margin-top:5px}.panel-buttons{display:flex;gap:6px;flex-wrap:wrap}.sr{position:absolute;clip-path:inset(100%);height:1px;width:1px;overflow:hidden}
+@media(max-width:1060px){.measure,.dock{width:91%}.conversation{font-size:14px}.bubble{max-width:89%}.foot .hint{display:none}.message{padding-left:0}.composer{padding:12px}.choice,.agent{padding-inline:4px;font-size:12px}.thread{padding-inline:8px;gap:4px 6px}.thread b{font-size:12px}#rail{width:233px}.conversation{padding-top:23px}.turn+.turn{margin-top:24px}.answer{margin-top:19px}}
+@media(max-width:800px){#rail{width:215px}.launch{padding-inline:10px}.thread{grid-template-columns:15px minmax(0,1fr)}.age,.project-head .count,.wide{display:none}.brand{padding:0 12px;height:67px}.brand small{font-size:10px}.thread small{font-size:11.5px}.launch kbd{display:none}.choice,.agent{font-size:12px;gap:4px}.agent+.choice{padding-left:6px}header{padding:0 12px;gap:7px!important}header b{font-size:13px}.bubble{max-width:95%}.status,.foot,.foot button,#usage{font-size:11.5px}.controls{gap:1px}.measure,.dock{width:93%}.message p{line-height:1.55}.conversation{padding-top:18px}.diff pre,.diff code{font-size:12px}.dock{padding-bottom:7px}.scenery{max-height:170px;margin-top:auto}#overview{padding:0 10px;gap:6px}}
+@media(max-width:660px){#rail{position:absolute;inset:0 auto 0 0;width:min(86%,285px);box-shadow:15px 0 50px #0006}#rail[hidden]+main .compact-new{display:flex}#rail main{pointer-events:none}.thread{grid-template-columns:16px minmax(0,1fr) auto;padding:10px}.thread b{font-size:13px}.age{display:block}.thread small{font-size:12px}.brand{padding-inline:17px}.launch{padding-inline:14px}.conversation{padding-top:19px}.composer textarea{font-size:16px}.foot .hint,.crumb{display:none}.foot{padding-top:2px}.dock{padding-bottom:5px}.controls .agent{padding-left:1px}.choice,.agent{font-size:12px}#usage{max-width:50%}.tests{flex-wrap:wrap}.tests code{font-size:11px}.status{flex-wrap:wrap;gap:1px 5px}.diff i{padding-right:9px}.diff pre span{padding-inline:9px}.conversation .bubble{max-width:94%}.diff .bar{gap:7px}.message{margin:0}.foot button{font-size:11px}.empty{margin-top:30px}}
+@media(max-width:440px){.agent .provider-name,.usage-price,.optional,.foot .end{display:none}.composer{padding:10px}.choice,.agent{font-size:11.5px;padding-inline:3px}.conversation{font-size:14px}.foot{justify-content:space-between}.controls{gap:2px}.message p code{font-size:12px}.empty h1{font-size:26px}}
+@media(max-width:355px){.controls .choice svg:first-child:not(:last-child),.status .duration{display:none}.controls{gap:0}.composer{padding:9px 7px}.choice,.agent{font-size:11px}}
+.search kbd{white-space:nowrap;flex:none}.search input{flex:1}.agent{flex-shrink:0}.controls{min-width:0}.controls .controls{max-width:calc(100% - 40px)}.thread[aria-current=true] b{font-weight:600}.controls .choice{min-height:32px}.thread .age{white-space:nowrap}.thread .sr{grid-column:1/-1}.thread small{line-height:1.55}.project-head button:first-child{min-width:0}.project-head .icon{flex-shrink:0}.brand .icon{width:28px}.status .row{gap:6px}.tests{margin-top:15px}.tests code{white-space:nowrap}.hint{white-space:nowrap}.brand small{padding-inline:5px}.foot{line-height:1.35}.dock{max-height:100%}.choice svg{flex:none}#risk,#notice{scrollbar-gutter:stable}#risk{margin:0 2px 9px}.compact-demo{display:none}
+@media(max-width:1060px){#overview{gap:6px;font-size:11.5px;white-space:nowrap;padding-inline:10px}#overview .end{display:none}.brand{gap:8px}.thread .age{font-size:10px}}
+@media(max-width:660px){.compact-demo{display:block;color:var(--dim);font-size:11px;margin-left:auto}.foot{justify-content:start}#rail .age{font-size:11px}}
+@media(max-width:355px){.compact-demo{display:none}.foot{gap:4px}.foot button{gap:4px}.controls .choice{max-width:100%}}
+.scenery svg{max-height:none;bottom:auto;top:50%;transform:translateY(-56%)}.scenery{max-height:190px;margin-top:auto}.scenery:before{content:'';position:absolute;inset:0;z-index:1;background:linear-gradient(to bottom,#101623 0%,transparent 14%,transparent 85%,#101622)}#submit.stop,#submit.stop:hover{background:#40252c;color:#ffb1ad}#submit.stop:hover{background:#593039}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="workspace">
+ <!-- Keep the emblem available to the empty state even with the rail hidden. -->
+ <svg aria-hidden="true" width="0" height="0" style="position:absolute" xmlns="http://www.w3.org/2000/svg">
+     <defs>
+      <linearGradient id="edge" x1="0" y1="0" x2="0.55" y2="1"><stop stop-color="#ffdfa7"/><stop offset=".54" stop-color="#f2c984"/><stop offset="1" stop-color="#d89f59"/></linearGradient>
+      <linearGradient id="bevel" x1="0" y1="0" x2="0.1" y2="1"><stop stop-color="#c38a49"/><stop offset="1" stop-color="#edb266"/></linearGradient>
+     <g id="ponya-emblem" fill="url(#edge)">
+      <path d="M24 0 29 6 25.9 11H22L19 6Z"/>
+      <path d="M17.5 14h13l-1 16L24 48l-5.5-18Z"/>
+      <path fill="url(#bevel)" d="M24 18 30.5 14l-1 16L24 48Z"/>
+      <path d="M14 6 15.5 25C8 21 5 18 2 11l9 4ZM34 6 32.5 25C40 21 43 18 46 11l-9 4Z"/>
+      <path d="M1 19l15 10 2.5 10C10 35 4 28 1 19ZM47 19 32 29l-2.5 10C38 35 44 28 47 19Z"/>
+     </g>
+     </defs>
+ </svg>
+ <aside id="rail" aria-label="Projects and chats">
+  <div class="brand row">
+   <span id="mark" role="img" aria-label="Ponya">
+    <svg class="crest" aria-hidden="true" viewBox="0 0 48 48"><use href="#ponya-emblem"/></svg>
+    <svg class="word" aria-hidden="true" viewBox="0 0 168 32" fill="currentColor" fill-rule="evenodd" xmlns="http://www.w3.org/2000/svg">
+     <path d="M0 1h13.5Q25 1 25 11T13.5 21H6v10H0Zm6 5v10h7.3q5.5 0 5.5-5t-5.5-5Z"/>
+     <path d="M47 .5a15.5 15.5 0 1 1 0 31 15.5 15.5 0 1 1 0-31Zm0 5.5a9.5 10 0 1 0 0 20 9.5 10 0 1 0 0-20Z"/>
+     <path d="M72 31V1h5.5L93 21V1h5.8v30h-5.4L77.8 11v20Z"/>
+     <path d="M106 1h7l8.4 13.4L130 1h6.7l-12.4 19v11h-6V20Z"/>
+     <path d="M136 31 149 1h6l13 30h-6.7L152 8l-5.2 13h8.2l2 5h-12.3l-2 5Z"/>
+    </svg>
+   </span>
+   <small>Demo</small><button class="icon end" data-act="hide" aria-label="Hide sidebar" title="Hide sidebar" data-icon="left"></button>
+  </div>
+  <div class="launch"><button class="primary" data-act="new"><span data-icon="compose"></span>New chat<kbd class="end">Ctrl K</kbd></button><label class="search row"><span data-icon="search"></span><input type="search" id="search" aria-label="Search chats" placeholder="Search chats"><kbd>Ctrl /</kbd></label></div>
+  <nav id="sessions" aria-label="Chats"></nav>
+  <div class="scenery" aria-hidden="true"><svg viewBox="0 0 300 160" preserveAspectRatio="none">
+   <defs><radialGradient id="dusk"><stop stop-color="#ef9b57" stop-opacity=".35"/><stop offset="1" stop-color="#d97e56" stop-opacity="0"/></radialGradient><linearGradient id="disc" x2="0" y2="1"><stop stop-color="#ffdd9c"/><stop offset="1" stop-color="#de825c"/></linearGradient></defs>
+   <ellipse cx="202" cy="100" rx="115" ry="81" fill="url(#dusk)"/>
+   <path d="M18 45h2m32-26h1m1 42h1m89-25h1m69-22h1m26 24h1m-21 7h1m64 13h1m-115 0h1m-78-7h1" stroke="#ffe0ac" opacity=".8"/>
+   <circle cx="201" cy="95" r="29" fill="url(#disc)"/><g fill="none" stroke="#ffd68a" opacity=".25"><circle cx="201" cy="95" r="36"/><circle cx="201" cy="95" r="40"/><path d="M245 77h46M106 86h64m-20 4h50m39 1h45"/></g>
+   <path fill="#4e4854" d="M0 104 15 94 32 91 57 77 94 100 117 95 131 90 138 93 152 85 169 99 180 98 206 108 229 94 237 96 256 84 268 88 300 75V160H0Z"/>
+   <path fill="#30394f" d="M0 75 13 80 37 96 55 95 84 109 93 106 122 95 131 96 150 110 175 115 189 112 209 110 225 100 236 101 258 87 275 97 300 88V160H0Z"/>
+   <path fill="#212b42" d="M0 91 19 96 39 104 65 100 84 103 111 117 130 116 160 128 181 121 206 122 233 108 241 110 257 98 266 100 300 80V160H0Z"/>
+   <path fill="none" stroke="#c58d68" stroke-width=".7" opacity=".6" d="m246 104 11-6 10 2 33-20M62 100l21 3 28 14 19-1 16 6m-15-26 18 14 14 3"/>
+   <path fill="#101622" d="M0 94 29 111 61 113 95 133 119 130 147 139 181 141 221 127 252 119 279 102 300 100V160H0Z"/>
+  </svg></div>
+  <button id="overview" data-act="monitor" aria-label="Workspace activity" title="Workspace activity"></button>
+ </aside>
+ <main>
+  <header class="row"><button id="reveal" class="icon" data-act="show" aria-label="Show chats" data-icon="left"></button><span class="crumb row" id="crumb"></span><b class="trim grow" id="title"></b><button class="compact-new icon" aria-label="New chat" data-act="new" data-icon="compose"></button><button class="icon" title="Session details" aria-label="Session details" data-act="details" data-icon="right"></button><button class="icon" title="Chat options" aria-label="Chat options" data-act="options" data-icon="more"></button></header>
+  <section class="reading" aria-label="Conversation"><div id="log" tabindex="0" aria-label="Chat history"><div class="measure conversation" id="messages"></div></div><button id="jump" data-act="bottom" hidden>↓ Latest message</button></section>
+  <div class="dock">
+   <div id="notice"></div><div class="row status"><span class="row" id="state" role="status"></span><button class="end" id="usage" data-act="details"></button></div>
+   <form class="composer" id="form"><textarea rows="2" id="message" aria-label="Message to the agent" spellcheck="true"></textarea><div id="risk"></div><div id="error" role="alert"></div><div class="controls row"><div class="controls row" id="settings"></div><button id="submit" class="end" type="submit"></button></div></form>
+   <div class="row foot"><button id="path" data-act="path"></button><button data-act="details" title="CLI permissions are unverified. Automatic actions are possible."><span data-icon="shield"></span>ACP · CLI unverified</button><span class="end hint">Shift + Enter for a new line</span><span class="compact-demo">Demo</span></div>
+  </div>
+ </main>
+ <dialog id="modal" aria-labelledby="dialogTitle"></dialog><div class="sr" role="status" id="announce"></div>
+</div>
+<script>
+(()=>{
+'use strict';
+const $=s=>document.querySelector(s), modal=$('#modal'), log=$('#log'), input=$('#message'), rail=$('#rail'), mobile=matchMedia('(max-width:660px)');
+const escapeText=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const glyphs={left:'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M9 4v16',right:'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M15 4v16',compose:'M12 5H5q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-7M17.5 3.5a2.1 2.1 0 013 3L12 15l-4 1 1-4z',search:'M17 10a7 7 0 11-14 0 7 7 0 0114 0m-2 5 6 6',folder:'M3 7V5q0-1 2-1h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2z',plus:'M12 5v14M5 12h14',down:'m6 9 6 6 6-6',next:'m9 6 6 6-6 6',run:'M20 12a8 8 0 1 1-8-8m4 1 1 .6m2 2 .7 1',done:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6',wait:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v6m0 3v.1',lost:'M11 4a1.2 1.2 0 0 1 2 0l9 15q.5 1-1 1H3q-1.5 0-1-1zM12 9v4m0 3v.1',denied:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M6 6l12 12',stop:'M6 6h12v12H6z',close:'M5 5l14 14M5 19 19 5',more:'M5 12h.2m6.8 0h.2m6.8 0h.2',shield:'M12 3 4 6v5q0 6 8 10 8-4 8-10V6zM12 8v4m0 3v.1',send:'M12 20V4m-7 7 7-7 7 7',pulse:'M2 12h5l3-9 4 18 3-9h5',doc:'M6 3h8l5 5v13H5V3h1m8 0v5h5M9 13h6m-6 4h4',copy:'M9 9h12v12H9zM15 6V3H3v12h3',model:'m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10',effort:'M3 18a10 10 0 1 1 18 0M12 15l5-6m-4 6a1 1 0 1 1-2 0 1 1 0 1 1 2 0',OpenCode:'M4 3h16v18H4zM9 8h6v8H9z',AGY:'M3 19 10 5q2-4 4 0l7 14m-14-6q5-4 10 0',tokens:'M3 9a9 5 0 1 1 18 0 9 5 0 1 1-18 0m0 0v6a9 5 0 0 0 18 0V9'};
+function icon(name,size=16){return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="${name==='more'?3.3:1.75}" fill="none"><path d="${glyphs[name]}"/></svg>`}
+function blade(size){return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 48 48"><use href="#ponya-emblem"/></svg>`}
+document.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=icon(el.dataset.icon,el.classList.contains('icon')?18:16));
+// Let standalone files fill the window. Keep the inline study at a stable desktop height.
+if(window.self===window.top && location.protocol==='file:'){
+ const size=()=>$('#workspace').style.height=Math.max(420,innerHeight)+'px';size();window.addEventListener('resize',size);
+}
+const projects={Notes:'/work/notes',Store:'/work/store'},models={OpenCode:['GPT-5.2','Claude Sonnet 4.5'],AGY:['Gemini 3 Pro','Gemini 3 Flash']};
+const labels={fresh:'New chat',run:'Running',done:'Turn finished',wait:'Waiting on you',denied:'Permission denied',lost:'Stop unconfirmed',stopping:'Stopping…',stopped:'Stop confirmed',gone:'Session unavailable'};
+const tone={run:'sky',done:'mint',wait:'gold',lost:'rose',denied:'rose',gone:'rose',fresh:'gold',stopped:'muted',stopping:'gold'};
+const isLive=t=>['run','wait','lost','stopping'].includes(t.state),canSend=t=>!isLive(t)&&t.state!=='gone',id=t=>'P'+String(t.id).padStart(2,'0');
+const statusIcon=t=>`<span class="${tone[t.state]}">${icon(({fresh:'compose',stopped:'stop',stopping:'run',gone:'lost'})[t.state]||t.state,15)}</span>`;
+const tasks=[],folded=new Set();let serial=6,current;
+function make(n,project,title,agent,state,note,ago,time,tokens,cost,prompt,answer){
+ const t={id:n,project,dir:n===4?'/work/store-docs':projects[project],title,agent,model:models[agent][n===3?1:0],effort:'High',state,note,ago,time,tokens,cost,draft:'',turns:[]};
+ if(prompt)t.turns.push({prompt,answer,time:'10:42 AM',model:t.model});tasks.push(t);return t
+}
+const start=make(6,'Notes','Review export format','OpenCode','done','12 tests passed','2m','34s','860','0.00','Can you check why my exported notes lose their tags?','The Markdown exporter writes the title and body, but skips the tags in the front matter.');
+start.turns[0].tools=['Read src/export.rs','Read tests/export.rs'];
+start.turns.push({prompt:'Keep the tags in the export and add a regression test.',time:'10:44 AM',model:start.model,diff:true,answer:'I added tags to the front matter and a test for notes with multiple tags.'});
+make(5,'Notes','Index notebook titles','AGY','lost','Stop unconfirmed','12s','3m',null,null,'Index the titles in each notebook.','I started scanning the notebook folders.');
+make(1,'Store','Check checkout totals','OpenCode','run','Reading totals.rs','3s','2m 11s','2,400',null,'Check how the cart total is calculated.','I’m tracing the order of discounts, taxes and shipping in totals.rs.');
+make(2,'Store','Check checkout refunds','OpenCode','wait','Refund tests need permission','38s','1m 43s',null,null,'Run the refund tests and explain any failures.','The refund tests need shell access. I’m waiting for permission to run the command.').turns[0].command='cargo test checkout::refunds';
+make(3,'Store','Check checkout taxes','OpenCode','run','Tracing VAT rounding','4m','6m 10s','6,005','0.04','Check the tax rounding for EU orders.','I’m tracing VAT rounding from line items to the invoice total.');
+make(4,'Store','Review tax guide','AGY','denied','Shell permission denied','8m','49s','1,130',null,'Review the tax guide and run its examples.','I reviewed the guide. Could not run the examples because shell access was denied.').turns[0].command='cargo test --doc';
+function nav(){
+ const q=$('#search').value.toLowerCase().trim();let count=0;
+ $('#sessions').innerHTML=Object.keys(projects).map(p=>{
+  const rows=tasks.filter(t=>t.project===p&&[p,t.title,t.note,t.agent,id(t),labels[t.state]].join(' ').toLowerCase().includes(q));if(!rows.length&&q)return '';count+=rows.length;
+  const open=!folded.has(p)||!!q;
+  return `<section class="project"><div class="row project-head"><button class="grow" data-fold="${p}" aria-expanded="${open}">${icon(open?'down':'next',13)}${icon('folder',16)}${p}</button><button class="icon" data-new="${p}" aria-label="New chat in ${p}" title="New chat in ${p}">${icon('plus')}</button></div>${open?rows.map(t=>`<button data-chat="${t.id}" class="thread" aria-current="${t===current}" title="${escapeText(id(t)+' · '+t.title+' · '+t.agent+' · '+labels[t.state])}">${statusIcon(t)}<b class="trim">${escapeText(t.title)}</b><span class="age">${t.ago}</span><small class="trim ${['wait','lost','denied','gone'].includes(t.state)?tone[t.state]:'muted'}">${escapeText(t.note)}</small><span class="sr">${id(t)} ${labels[t.state]}</span></button>`).join(''):''}</section>`
+ }).join('');
+ if(!count&&q)$('#sessions').innerHTML='<p class="muted">No matching chats.</p><button data-act="clear">Clear search</button>';
+ const running=tasks.filter(t=>t.state==='run').length,attention=tasks.filter(t=>['wait','lost','gone'].includes(t.state)).length;
+ $('#overview').innerHTML=`<span class="sky">${icon('pulse',18)}</span>${running} running <span class="muted">·</span><span class="gold">${attention} need attention</span><span class="end">${icon('next',14)}</span>`;
+}
+function diff(){return `<div class="diff"><div class="row bar"><span class="gold">${icon('doc',15)}</span><code class="trim">src/export.rs</code><small class="mint end">+2</small><small class="rose">−1</small><button class="copy" title="Copy patch" aria-label="Copy patch" data-act="copy">${icon('copy',15)}</button></div><pre><code><span><i>41</i> let mut meta = Metadata::new();</span><span class="minus"><i>42</i>-meta.title = note.title;</span><span class="plus"><i>42</i>+meta.title = note.title.clone();</span><span class="plus"><i>43</i>+meta.tags = note.tags.clone();</span></code></pre></div><div class="row tests"><span class="mint row">${icon('done',15)}12 tests passed</span><span class="muted">·</span><code class="muted">cargo test export</code></div>`}
+function turn(h,t){return `<article class="turn"><div aria-label="You" class="bubble">${escapeText(h.prompt)}</div><div class="answer"><div class="sender"><span class="avatar ${t.agent==='AGY'?'agy':''}">${icon(t.agent,16)}</span><b>${t.agent}</b><time>${h.time}</time></div><div class="message">${h.tools?`<details class="tools"><summary>${icon('doc',14)}Read ${h.tools.length} files ${icon('next',13)}</summary><pre>${h.tools.map(escapeText).join('\n')}</pre></details>`:''}<p>${escapeText(h.answer)}</p>${h.diff?diff():''}${h.command?`<div class="diff"><div class="bar row">${t.id===4?'Denied':'Requested'} command<button class="copy end" data-act="copy">${icon('copy',15)} Copy</button></div><pre><code>  ${escapeText(h.command)}</code></pre></div>`:''}<div class="updates">${(h.updates||[]).map(u=>`<p>${escapeText(u)}</p>`).join('')}</div></div></div></article>`}
+function history(t){
+ $('#messages').innerHTML=t.turns.length?t.turns.map(h=>turn(h,t)).join(''):`<div class="empty">${blade(55)}<h1>What are we building?</h1><p>Start a chat with ${t.agent} in <code>${t.dir}</code>.</p><button data-prompt="Walk me through this project.">Explain this project</button><button data-prompt="Review the latest changes and flag anything that needs a closer look.">Review changes</button></div>`;
+}
+function choice(act,label,ico,disabled=false){return `<button type="button" class="choice" data-act="${act}" title="${act}: ${label}" ${disabled?'disabled':''}>${ico?icon(ico,15):''}${label}${disabled?'':icon('down',12)}</button>`}
+function warning(){
+ const t=current,others=tasks.filter(x=>x!==t&&x.dir===t.dir&&isLive(x));
+ $('#risk').textContent=canSend(t)&&(t.state==='fresh'||t.draft.trim())&&others.length?'Shared directory with '+others.map(x=>id(x)+' '+x.title).join(', ')+'. Changes could overlap.':'';
+}
+function refresh(){
+ const t=current,s=t.state,ready=canSend(t),stop=s==='run'||s==='wait',fresh=s==='fresh';
+ $('#crumb').innerHTML=`${icon('folder')} ${t.project} <span style="opacity:.55">/</span>`;$('#title').textContent=t.title;
+ const tips={fresh:'Sample chat · CLI permissions are unverified. Automatic actions are possible.',wait:'This agent needs command permission. Ponya cannot approve it. Stop this turn, review your CLI settings, then resume if available.',lost:'Connection lost. The agent may still be working. Sending again could duplicate work. <button data-act="check">Check status</button>',gone:'The original session is unavailable. History is still here. <button data-act="new">New chat</button>',denied:'Shell access was denied. The examples did not run. Review your CLI settings before following up.',stopping:'Waiting for the provider to confirm cancellation. Your draft stays here.',stopped:'Review your CLI settings before resuming the same session.'};
+ $('#notice').innerHTML=tips[s]||'';
+ $('#state').innerHTML=`${statusIcon(t)}${s==='fresh'?'Ready':s==='denied'?'Turn finished · Denied':labels[s]}${t.time?`<span class="duration">· ${t.time}</span>`:''}`;
+ $('#usage').innerHTML=fresh?'Chat settings':`${icon('tokens',14)} ${t.tokens?t.tokens+' tokens':'Usage unavailable'}${t.cost!==null?`<span class="usage-price">· $${t.cost}</span>`:''}`;
+ const provider=`${icon(t.agent,16)}<span class="provider-name">${t.agent}</span>`;
+ $('#settings').innerHTML=(fresh?`<button type="button" data-act="agent" class="agent" aria-label="Choose agent: ${t.agent}">${provider}${icon('down',13)}</button>`:`<span class="agent" title="${t.agent} · Bound to this session">${provider}</span>`)+choice('model',t.model,'',!ready)+(t.model===models[t.agent][0]?choice('effort',t.effort,'effort',!ready):'');
+ $('#path').innerHTML=`${icon('folder',15)}${t.dir}${fresh?icon('down',12):''}`;
+ const b=$('#submit');b.className='end'+(stop?' stop':'');b.disabled=!ready&&!stop;b.type=stop?'button':'submit';b.dataset.act=stop?'stop':'send';b.innerHTML=stop?icon('stop',15)+'Stop':icon('send',20);b.title=stop?'Stop turn':ready?'Send message (Enter)':'Sending unavailable';b.setAttribute('aria-label',b.title);
+ input.placeholder=ready?`Message ${t.agent}…`:s==='gone'?'Session unavailable':'Draft a follow-up · Send after this turn…';input.disabled=s==='gone';warning();nav();
+}
+function bottom(){log.scrollTop=log.scrollHeight;$('#jump').hidden=true}
+function nearEnd(){return log.scrollHeight-log.scrollTop-log.clientHeight<12}
+log.onscroll=()=>{$('#jump').hidden=nearEnd()};
+function draft(){current.draft=input.value;$('#error').textContent='';input.style.height='auto';input.style.height=Math.min(121,input.scrollHeight)+'px';warning()}
+input.oninput=draft;
+function sidebar(show){rail.hidden=!show;$('main').inert=show&&mobile.matches}
+function openChat(t,focus=true){
+ if(current)current.position=nearEnd()?null:log.scrollTop;
+ current=t;folded.delete(t.project);$('#search').value='';if(mobile.matches)sidebar(false);input.value=t.draft;draft();history(t);refresh();
+ if(t.position!=null)log.scrollTop=t.position;else bottom();$('#jump').hidden=nearEnd();
+ if(focus)(input.disabled?log:input).focus({preventScroll:true});
+}
+function newChat(project=current.project){
+ let t=tasks.find(x=>x.state==='fresh'&&x.project===project&&!x.draft);
+ if(!t){t=make(++serial,project,'New chat','OpenCode','fresh','Draft','now','',null,null);tasks.unshift(tasks.pop())}
+ openChat(t);
+}
+function append(t,h,text){
+ (h.updates??=[]).push(text);if(t!==current)return;
+ const follow=nearEnd()&&!getSelection().toString(),p=document.createElement('p');p.textContent=text;$('#messages').lastElementChild.querySelector('.updates').append(p);if(follow)bottom();else $('#jump').hidden=false;
+}
+function change(t,state,note){t.state=state;t.note=note;t.ago='now';if(t===current)refresh();else{nav();warning();$('#announce').textContent=t.title+' · '+note}}
+function cancel(t,lost=false){
+ if(!['run','wait'].includes(t.state))return;
+ change(t,'stopping','Waiting for confirmation');
+ setTimeout(()=>{if(t.state==='stopping')change(t,lost?'lost':'stopped',lost?'Stop unconfirmed':'Stop confirmed')},1000);
+}
+function submit(){
+ const t=current,prompt=input.value.trim();if(!canSend(t))return;
+ if(!prompt){$('#error').textContent='Enter a message to send.';input.focus();return}
+ if(t.condition){$('#error').innerHTML=escapeText(t.condition)+' <button type="button" data-act="repair">Simulate fix</button>';return}
+ if(t.state==='fresh')t.title=prompt.split('\n')[0].slice(0,55);
+ const h={prompt,model:t.model,effort:t.effort,time:new Date().toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}),answer:'I’m checking the project context.'};
+ t.turns.push(h);t.time='0s';t.tokens=t.cost=null;input.value='';draft();change(t,'run','Checking project context');history(t);bottom();input.focus();
+ function active(){return t.state==='run'&&t.turns.at(-1)===h}
+ setTimeout(()=>{if(active()){t.note='Reading project files';append(t,h,'Reading '+t.dir+'…');nav()}},1300);
+ setTimeout(()=>{
+  if(!active())return;
+  const result=t.project==='Notes'?'The export code lives in src/export.rs. The sample tests cover titles, body text and multiple tags.':'Checkout totals and refunds share the same calculation path. I’d check the rounding rules before changing either.';
+  append(t,h,'Sample response: '+result+' No files were changed.');t.time='5s';change(t,'done','Turn finished');
+ },4800);
+}
+function panel(title,content){
+ modal.innerHTML=`<div class="row"><h2 id="dialogTitle">${title}</h2><button class="icon end" data-act="close" aria-label="Close">${icon('close')}</button></div>${content}`;
+ if(!modal.open)modal.showModal();modal.scrollTop=0;
+}
+function options(key){
+ const t=current,items={agent:Object.keys(models),model:models[t.agent],effort:['Provider default','Low','Medium','High'],path:['/work/notes','/work/store','/work/store-docs']}[key];
+ panel({agent:'Agent',model:'Model',path:'Project directory',effort:'Reasoning effort'}[key],items.map(v=>`<button class="option" data-key="${key}" data-value="${v}">${icon(key==='agent'?v:key==='path'?'folder':key)}<span class="grow">${v}${v==='AGY'?' · Antigravity':''}${key==='model'&&v===items[1]?'<small>Provider controls reasoning effort</small>':''}</span>${v===t[key==='path'?'dir':key]?statusIcon({state:'done'}):''}</button>`).join('')+'<p>Sample options only. Actual choices depend on the connected CLI and session.</p>');
+}
+function details(){
+ const t=current;
+ const fields=[['Chat',id(t)+' · '+t.title],['Directory',t.dir],['Agent',t.agent+' · ACP'],['Model',t.model],['Effort',t.effort],['Status',labels[t.state]],['Last activity',t.note],['Active time',t.time||'No turns yet'],['Tokens',t.tokens||'Unavailable'],['Cost',t.cost===null?'Unavailable':`USD ${t.cost} · reported`]];
+ panel('Session details',`<dl>${fields.map(([k,v])=>`<div><dt>${k}</dt><dd>${escapeText(v)}</dd></div>`).join('')}</dl><p class="caution">CLI permissions are unverified. Automatic actions are possible. Ponya cannot approve requests.</p><p>Simulated session. Usage shows the latest turn where reported. Results come from the agent and haven’t been independently verified.</p>`);
+}
+function monitor(){
+ panel('Workspace activity',tasks.map(t=>`<button class="option" data-chat="${t.id}">${statusIcon(t)}<span class="grow"><b>${escapeText(t.title)}</b><small>${id(t)} · ${t.project} · ${t.agent} · ${labels[t.state]}<br>${escapeText(t.note)}</small></span><small>${t.time}</small></button>`).join(''));
+}
+function menu(){
+ const t=current,btn=(act,label)=>`<button class="plain" data-act="${act}">${label}</button>`;
+ panel('Chat options',`<div class="panel-buttons">${btn('new','New chat')}${btn('details','Session details')}${btn('monitor','Workspace activity')}</div><h3>Keyboard shortcuts</h3><dl><div><dt>Enter</dt><dd>Send between turns</dd></div><div><dt>Shift + Enter</dt><dd>Insert a line break</dd></div><div><dt>Ctrl + K</dt><dd>New chat</dd></div><div><dt>Ctrl + /</dt><dd>Search chats</dd></div></dl><h3>Prototype controls</h3><p>Messages stay in this preview. Responses are scripted. Refresh to restore the sample workspace.</p><div class="panel-buttons">${t.state==='run'?btn('finish','Finish turn'):''}${['run','wait'].includes(t.state)?btn('disconnect','Lose connection on stop'):''}${t.state==='lost'?btn('confirmed','Receive stop confirmation'):''}${canSend(t)&&t.turns.length?btn('missing','Lose session'):''}${t.state==='fresh'?btn('auth','Require sign-in'):''}</div>`);
+}
+async function copyCode(b){
+ const node=b.closest('.diff').querySelector('code'),lines=Array.from(node.querySelectorAll('span'));
+ const text=lines.length?lines.map(x=>x.lastChild.textContent).join('\n'):node.textContent.trim();
+ try{await navigator.clipboard.writeText(text);b.textContent='Copied';setTimeout(()=>{b.innerHTML=icon('copy',15)},1300)}catch{
+  panel('Copy code',`<p>Clipboard access is unavailable here. Press Ctrl + C to copy the selection.</p><textarea aria-label="Code" readonly rows="6" style="width:100%;font-family:var(--mono)">${escapeText(text)}</textarea>`);$('dialog textarea').select();
+ }
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b||b.disabled)return;
+ const {act,chat,fold,key,value,prompt}=b.dataset,t=current;
+ if(b.closest('dialog'))modal.close();
+ if(chat){openChat(tasks.find(x=>x.id===Number(chat)));return}
+ if(fold){$('#search').value='';if(folded.has(fold))folded.delete(fold);else folded.add(fold);nav();$(`[data-fold="${fold}"]`).focus();return}
+ if(b.dataset.new){newChat(b.dataset.new);return}
+ if(prompt){input.value=prompt;draft();input.focus();return}
+ if(key){
+  if(!canSend(t))return;
+  if(key==='path'){t.dir=value;t.project=value==='/work/notes'?'Notes':'Store';folded.delete(t.project)}else t[key]=value;
+  if(key==='agent')t.model=models[value][0];if(['agent','model'].includes(key))t.effort='Provider default';
+  if(t.state==='fresh')history(t);refresh();input.focus();return;
+ }
+ switch(act){
+  case 'new':newChat();break;
+  case 'monitor':monitor();break;
+  case 'options':menu();break;
+  case 'details':details();break;
+  case 'agent':case 'model':case 'effort':options(act);break;
+  case 'path':if(t.state==='fresh')options('path');else details();break;
+  case 'stop':case 'disconnect':if(e.detail<2){cancel(t,act==='disconnect');input.focus()}break;
+  case 'check':$('#notice').textContent='Provider unreachable. This turn may still be active. Sending remains unavailable.';break;
+  case 'finish':if(t.state==='run')change(t,'done','Turn finished');break;
+  case 'confirmed':change(t,'stopped','Stop confirmed');break;
+  case 'missing':change(t,'gone','Session unavailable');break;
+  case 'auth':t.condition='Sign in to '+t.agent+' externally to continue.';break;
+  case 'repair':delete t.condition;$('#error').textContent='';input.focus();break;
+  case 'copy':copyCode(b);break;
+  case 'clear':$('#search').value='';nav();$('#search').focus();break;
+  case 'bottom':bottom();log.focus();break;
+  case 'hide':sidebar(false);$('#reveal').focus();break;
+  case 'show':sidebar(true);$('#search').focus();break;
+ }
+});
+$('#form').onsubmit=e=>{e.preventDefault();submit()};
+$('#search').oninput=nav;
+document.addEventListener('keydown',e=>{
+ if(modal.open||e.isComposing)return;
+ if(e.key==='Escape'&&!rail.hidden&&mobile.matches){sidebar(false);$('#reveal').focus();return}
+ if(e.key==='Enter'&&e.target===input&&!e.shiftKey&&canSend(current)){e.preventDefault();if(!e.repeat)submit();return}
+ if(!e.ctrlKey&&!e.metaKey)return;
+ if(e.key.toLowerCase()==='k'){e.preventDefault();if(!e.repeat)newChat()}
+ if(e.key==='/'){e.preventDefault();sidebar(true);$('#search').focus()}
+});
+mobile.onchange=()=>sidebar(!mobile.matches);sidebar(!mobile.matches);openChat(start,false);
+})();
+</script>
+</body>
+</html>
