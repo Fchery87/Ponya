@@ -64,6 +64,7 @@ pub(crate) struct CoreInner {
     pub(crate) handles: Mutex<HashMap<(TaskId, TurnId), Arc<dyn AgentHandle>>>,
     pub(crate) submissions: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     pub(crate) subscribers: Mutex<Vec<Subscriber>>,
+    pub(crate) previews: Mutex<HashMap<Uuid, HistoryPreview>>,
 }
 
 pub(crate) struct Subscriber {
@@ -95,7 +96,8 @@ impl Core {
         adapters: Vec<Arc<dyn Adapter>>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, Error> {
-        let store = Store::open_private_at(state_dir)?;
+        let mut store = Store::open_private_at(state_dir)?;
+        prune_store(&mut store, clock.now_ms())?;
         let mut preset_map = HashMap::new();
         for preset in presets {
             preset_map.insert(preset.id.as_str().to_owned(), preset);
@@ -113,6 +115,7 @@ impl Core {
                 handles: Mutex::new(HashMap::new()),
                 submissions: Mutex::new(HashMap::new()),
                 subscribers: Mutex::new(Vec::new()),
+                previews: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -520,13 +523,14 @@ impl Core {
                 "the adapter returned an incomplete session identity".into(),
             ));
         }
-        let title = derive_title(
-            match &kind {
-                Kind::New { title, .. } => title.as_deref(),
-                _ => None,
-            },
-            &sanitized_prompt.text,
-        );
+        let explicit_title = match &kind {
+            Kind::New { title, .. } => title.as_deref(),
+            _ => None,
+        };
+        let title_from_prompt = explicit_title
+            .map(|value| sanitize_summary(value).text.trim().is_empty())
+            .unwrap_or(true);
+        let title = derive_title(explicit_title, &sanitized_prompt.text);
         let policy = policy_label(&prepared.capabilities);
         let commit_result = (|| -> Result<(TaskId, TurnId, Turn, Vec<Conflict>), Error> {
             let mut store = self.lock_store()?;
@@ -556,6 +560,7 @@ impl Core {
                 let _ = existing_binding;
                 let turn_id = insert_turn_and_prompt(
                     tx, task_id, submission, &prepared, &policy, &sanitized_prompt, &prompt, now,
+                    title_from_prompt || matches!(kind, Kind::Resume { .. }),
                 )?;
                 let conflicts = conflicts_for_dir(tx, &prepared.dir, Some(task_id))?;
                 let turn = fetch_turn(tx, turn_id)?;
@@ -601,6 +606,7 @@ impl Core {
                 self.record_dispatch_failure(task_id, turn_id, delivery, now)?;
             }
         }
+        let _ = self.prune_now_sync();
         Ok(SendReceipt {
             submission,
             task_id,
@@ -852,6 +858,7 @@ impl Core {
             self.publish_event(task_id, &event);
             self.publish(CoreEvent::TaskChanged(task_id));
         }
+        let _ = self.prune_now_sync();
         Ok(())
     }
 
@@ -1127,6 +1134,174 @@ impl Core {
                 Ok(turn)
             })
             .map(|(turn, _)| turn)
+    }
+
+    pub fn prune_now_sync(&self) -> Result<usize, Error> {
+        let mut store = self.lock_store()?;
+        let removed = prune_store(&mut store, self.now_ms())?;
+        drop(store);
+        if removed > 0 {
+            let ids = {
+                let store = self.lock_store()?;
+                store.read(all_task_ids)?.0
+            };
+            self.publish(CoreEvent::HistoryChanged { task_ids: ids });
+        }
+        Ok(removed)
+    }
+
+    pub fn preview_history_sync(&self, change: HistoryChange) -> Result<HistoryPreview, Error> {
+        let now = self.now_ms();
+        match &change {
+            HistoryChange::SetRetention(retention)
+                if retention.content_bytes <= 0 || retention.days <= 0 =>
+            {
+                return Err(Error::Invalid("retention must be positive".into()));
+            }
+            HistoryChange::Clear(tasks) if tasks.is_empty() => {
+                return Err(Error::Invalid("select at least one task to clear".into()));
+            }
+            _ => {}
+        }
+        let store = self.lock_store()?;
+        let preview = store.read(|conn| {
+            let before = retention_from(conn)?;
+            let (selected_tasks, excluded, event_bytes_to_remove, affected_turns) = match &change {
+                HistoryChange::SetRetention(retention) => {
+                    let all = all_task_ids(conn)?;
+                    let cutoff = now - retention.days.saturating_mul(DAY_MS);
+                    let old_bytes: i64 = conn.query_row("SELECT COALESCE(SUM(length(CAST(text AS BLOB))), 0) FROM events WHERE at < ?1", params![cutoff], |r| r.get(0)).map_err(project_error)?;
+                    let total_bytes = content_bytes(conn)?;
+                    let total_event_bytes: i64 = conn.query_row("SELECT COALESCE(SUM(length(CAST(text AS BLOB))), 0) FROM events", [], |r| r.get(0)).map_err(project_error)?;
+                    let overflow = (total_bytes - retention.content_bytes).max(0);
+                    let event_bytes = old_bytes.max(overflow).min(total_event_bytes);
+                    let affected: i64 = conn.query_row("SELECT COUNT(*) FROM turns WHERE task_id IN (SELECT id FROM tasks) AND (started_at >= 0)", [], |r| r.get(0)).map_err(project_error).unwrap_or(0);
+                    let affected = if event_bytes > 0 { affected as usize } else { 0 };
+                    (all, Vec::new(), event_bytes, affected)
+                }
+                HistoryChange::Clear(tasks) => {
+                    let mut selected = Vec::new();
+                    let mut excluded = Vec::new();
+                    let mut seen = std::collections::BTreeSet::new();
+                    for task in tasks {
+                        if !seen.insert(*task) { continue; }
+                        fetch_task(conn, *task)?;
+                        if task_has_unresolved(conn, *task)? {
+                            excluded.push((*task, "active or unresolved task; reconcile before clearing".into()));
+                        } else {
+                            selected.push(*task);
+                        }
+                    }
+                    let mut bytes = 0i64;
+                    let mut turns = 0usize;
+                    for task in &selected {
+                        bytes += conn.query_row("SELECT COALESCE(SUM(length(CAST(text AS BLOB))), 0) FROM events WHERE task_id = ?1", params![task.get()], |r| r.get::<_, i64>(0)).map_err(project_error)?;
+                        turns += conn.query_row("SELECT COUNT(*) FROM turns WHERE task_id = ?1", params![task.get()], |r| r.get::<_, i64>(0)).map_err(project_error)? as usize;
+                    }
+                    (selected, excluded, bytes, turns)
+                }
+            };
+            Ok(HistoryPreview {
+                id: Uuid::new_v4(), change: change.clone(), selected_tasks, excluded, event_bytes_to_remove,
+                affected_turns, before, after: match &change { HistoryChange::SetRetention(r) => Some(r.clone()), _ => None },
+                expires_at: now + 300_000,
+            })
+        })?.0;
+        self.inner
+            .previews
+            .lock()
+            .map_err(|_| Error::Store("preview lock poisoned".into()))?
+            .insert(preview.id, preview.clone());
+        Ok(preview)
+    }
+
+    pub fn confirm_history_sync(&self, preview_id: Uuid) -> Result<AppliedHistoryChange, Error> {
+        let now = self.now_ms();
+        let preview = {
+            let mut previews = self
+                .inner
+                .previews
+                .lock()
+                .map_err(|_| Error::Store("preview lock poisoned".into()))?;
+            let Some(preview) = previews.get(&preview_id).cloned() else {
+                return Err(Error::StalePreview);
+            };
+            if now > preview.expires_at {
+                previews.remove(&preview_id);
+                return Err(Error::StalePreview);
+            }
+            preview
+        };
+        let mut store = self.lock_store()?;
+        let (_, revision) = store.read(|_| Ok(()))?;
+        let (applied, _revision) = store.commit(revision, |tx| {
+            let current = retention_from(tx)?;
+            match &preview.change {
+                HistoryChange::SetRetention(retention) => {
+                    if retention.content_bytes <= 0 || retention.days <= 0 {
+                        return Err(Error::Invalid("retention must be positive".into()));
+                    }
+                    tx.execute(
+                        "UPDATE retention SET content_bytes = ?1, days = ?2 WHERE id = 1",
+                        params![retention.content_bytes, retention.days],
+                    )
+                    .map_err(project_error)?;
+                    let removed_events = prune_tx(tx, now, retention)?;
+                    let retained_tasks = all_task_ids(tx)?;
+                    Ok(AppliedHistoryChange {
+                        retained_tasks,
+                        cleared_tasks: Vec::new(),
+                        excluded: Vec::new(),
+                        retention: retention.clone(),
+                        removed_events,
+                    })
+                }
+                HistoryChange::Clear(requested) => {
+                    let mut cleared = Vec::new();
+                    let mut excluded = Vec::new();
+                    let mut seen = std::collections::BTreeSet::new();
+                    let mut removed_events = 0usize;
+                    for task in requested {
+                        if !seen.insert(*task) {
+                            continue;
+                        }
+                        fetch_task(tx, *task)?;
+                        if task_has_unresolved(tx, *task)? {
+                            excluded.push((
+                                *task,
+                                "active or unresolved task; reconcile before clearing".into(),
+                            ));
+                            continue;
+                        }
+                        removed_events += clear_task_content(tx, *task)?;
+                        cleared.push(*task);
+                    }
+                    let cleared_set: std::collections::BTreeSet<TaskId> =
+                        cleared.iter().copied().collect();
+                    let retained_tasks = all_task_ids(tx)?
+                        .into_iter()
+                        .filter(|id| !cleared_set.contains(id))
+                        .collect();
+                    Ok(AppliedHistoryChange {
+                        retained_tasks,
+                        cleared_tasks: cleared,
+                        excluded,
+                        retention: current.clone(),
+                        removed_events,
+                    })
+                }
+            }
+        })?;
+        if let Ok(mut previews) = self.inner.previews.lock() {
+            previews.remove(&preview_id);
+        }
+        drop(store);
+        let ids = {
+            let store = self.lock_store()?;
+            store.read(all_task_ids)?.0
+        };
+        self.publish(CoreEvent::HistoryChanged { task_ids: ids });
+        Ok(applied)
     }
 
     pub fn history_sync(&self, task: TaskId, after: i64, limit: u16) -> Result<HistoryPage, Error> {
@@ -1643,6 +1818,216 @@ fn fetch_event(conn: &Connection, task: TaskId, seq: i64) -> Result<Event, Error
         .map_err(|error| match error { rusqlite::Error::QueryReturnedNoRows => Error::Missing, other => project_error(other) })
 }
 
+const DAY_MS: i64 = 86_400_000;
+
+fn retention_from(conn: &Connection) -> Result<Retention, Error> {
+    conn.query_row(
+        "SELECT content_bytes, days FROM retention WHERE id = 1",
+        [],
+        |row| {
+            Ok(Retention {
+                content_bytes: row.get(0)?,
+                days: row.get(1)?,
+            })
+        },
+    )
+    .map_err(project_error)
+}
+
+fn all_task_ids(conn: &Connection) -> Result<Vec<TaskId>, Error> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM tasks ORDER BY id")
+        .map_err(project_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(project_error)?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(
+            TaskId::new(row.map_err(project_error)?)
+                .map_err(|_| Error::Store("invalid task id".into()))?,
+        );
+    }
+    Ok(ids)
+}
+
+fn task_has_unresolved(conn: &Connection, task: TaskId) -> Result<bool, Error> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM turns WHERE task_id = ?1 AND state IN ('running','waiting-on-you','stopping','unknown')", params![task.get()], |r| r.get(0)).map_err(project_error)?;
+    Ok(count > 0)
+}
+
+/// Bytes counted against retention include events and every stored content copy
+/// whose originating event still exists (origin sequence is non-null).
+pub(crate) fn content_bytes(conn: &Connection) -> Result<i64, Error> {
+    let mut total: i64 = 0;
+    let queries = [
+        "SELECT COALESCE(SUM(length(CAST(text AS BLOB))), 0) FROM events",
+        "SELECT COALESCE(SUM(length(CAST(title AS BLOB))), 0) FROM tasks WHERE title_origin_seq IS NOT NULL",
+        "SELECT COALESCE(SUM(CASE WHEN current_origin_seq IS NOT NULL THEN length(CAST(current AS BLOB)) ELSE 0 END + CASE WHEN final_origin_seq IS NOT NULL THEN length(CAST(COALESCE(final_text, '') AS BLOB)) ELSE 0 END + CASE WHEN failure_origin_seq IS NOT NULL THEN length(CAST(COALESCE(failure, '') AS BLOB)) ELSE 0 END + CASE WHEN evidence_origin_seq IS NOT NULL THEN length(CAST(evidence_json AS BLOB)) ELSE 0 END), 0) FROM turns",
+        "SELECT COALESCE(SUM(CASE WHEN origin_seq IS NOT NULL THEN length(CAST(reason AS BLOB)) ELSE 0 END), 0) FROM requests",
+    ];
+    for query in queries {
+        total = total.saturating_add(
+            conn.query_row(query, [], |row| row.get::<_, i64>(0))
+                .map_err(project_error)?,
+        );
+    }
+    Ok(total)
+}
+
+fn pruned_evidence(outcome: &std::collections::BTreeSet<Evidence>) -> Vec<Evidence> {
+    let mut result = std::collections::BTreeSet::new();
+    let mut expired = 0u32;
+    let mut denials = 0usize;
+    for item in outcome {
+        match item {
+            Evidence::Denial { tool, .. } => {
+                if denials < 16 {
+                    let tool = tool
+                        .as_deref()
+                        .map(|name| crate::sanitize::sanitize_tool_name(name).text)
+                        .map(|name| name.chars().take(128).collect::<String>());
+                    result.insert(Evidence::Denial {
+                        tool,
+                        reason: "Earlier reason omitted".into(),
+                    });
+                    denials += 1;
+                }
+            }
+            Evidence::ExpiredRequest { count } => expired = expired.saturating_add(*count),
+            Evidence::UnresolvedInput => {
+                result.insert(Evidence::UnresolvedInput);
+            }
+            Evidence::Unverified => {
+                result.insert(Evidence::Unverified);
+            }
+            Evidence::AgentClaim { .. } | Evidence::Limitation { .. } => {}
+        }
+    }
+    if expired > 0 {
+        result.insert(Evidence::ExpiredRequest { count: expired });
+    }
+    result.into_iter().collect()
+}
+
+fn genericize_task_copies(conn: &Connection, task: TaskId) -> Result<(), Error> {
+    let omitted: i64 = conn
+        .query_row(
+            "SELECT omitted_through FROM tasks WHERE id = ?1",
+            params![task.get()],
+            |r| r.get(0),
+        )
+        .map_err(project_error)?;
+    conn.execute("UPDATE tasks SET title = 'Task P' || id, title_origin_seq = NULL, title_origin_at = NULL WHERE id = ?1 AND title_origin_seq IS NOT NULL AND title_origin_seq <= ?2", params![task.get(), omitted]).map_err(project_error)?;
+    conn.execute(
+        "UPDATE turns SET \
+         current = CASE WHEN current_origin_seq IS NOT NULL AND current_origin_seq <= ?1 THEN NULL ELSE current END, \
+         current_origin_seq = CASE WHEN current_origin_seq IS NOT NULL AND current_origin_seq <= ?1 THEN NULL ELSE current_origin_seq END, \
+         current_origin_at = CASE WHEN current_origin_seq IS NOT NULL AND current_origin_seq <= ?1 THEN NULL ELSE current_origin_at END, \
+         final_text = CASE WHEN final_origin_seq IS NOT NULL AND final_origin_seq <= ?1 THEN NULL ELSE final_text END, \
+         final_origin_seq = CASE WHEN final_origin_seq IS NOT NULL AND final_origin_seq <= ?1 THEN NULL ELSE final_origin_seq END, \
+         final_origin_at = CASE WHEN final_origin_seq IS NOT NULL AND final_origin_seq <= ?1 THEN NULL ELSE final_origin_at END, \
+         failure = CASE WHEN failure_origin_seq IS NOT NULL AND failure_origin_seq <= ?1 THEN NULL ELSE failure END, \
+         failure_origin_seq = CASE WHEN failure_origin_seq IS NOT NULL AND failure_origin_seq <= ?1 THEN NULL ELSE failure_origin_seq END, \
+         failure_origin_at = CASE WHEN failure_origin_seq IS NOT NULL AND failure_origin_seq <= ?1 THEN NULL ELSE failure_origin_at END \
+         WHERE task_id = ?2",
+        params![omitted, task.get()],
+    ).map_err(project_error)?;
+    let evidence_rows: Vec<(i64, String, Option<i64>)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, evidence_json, evidence_origin_seq FROM turns WHERE task_id = ?1")
+            .map_err(project_error)?;
+        let rows = stmt
+            .query_map(params![task.get()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(project_error)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(project_error)?);
+        }
+        out
+    };
+    for (turn_id, evidence_json, origin) in evidence_rows {
+        if origin.is_some_and(|seq| seq <= omitted) {
+            let parsed: std::collections::BTreeSet<Evidence> =
+                serde_json::from_str::<Vec<Evidence>>(&evidence_json)
+                    .map(|v| v.into_iter().collect())
+                    .unwrap_or_default();
+            let pruned = pruned_evidence(&parsed);
+            let json = serde_json::to_string(&pruned).unwrap_or_else(|_| "[]".into());
+            conn.execute("UPDATE turns SET evidence_json = ?1, evidence_origin_seq = NULL, evidence_origin_at = NULL WHERE id = ?2", params![json, turn_id]).map_err(project_error)?;
+        }
+    }
+    conn.execute(
+        "UPDATE requests SET reason = 'Earlier request content omitted', origin_seq = NULL, origin_at = NULL \
+         WHERE origin_seq IS NOT NULL AND origin_seq <= ?1 AND turn_id IN (SELECT id FROM turns WHERE task_id = ?2)",
+        params![omitted, task.get()],
+    ).map_err(project_error)?;
+    Ok(())
+}
+
+fn prune_tx(conn: &Connection, now: i64, retention: &Retention) -> Result<usize, Error> {
+    let cutoff = now.saturating_sub(retention.days.saturating_mul(DAY_MS));
+    let mut removed = 0usize;
+    loop {
+        let bytes = content_bytes(conn)?;
+        let oldest: Option<(i64, i64, i64)> = conn
+            .query_row(
+                "SELECT task_id, seq, at FROM events ORDER BY at ASC, task_id ASC, seq ASC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(project_error)?;
+        let Some((task_raw, seq, at)) = oldest else {
+            break;
+        };
+        if bytes <= retention.content_bytes && at >= cutoff {
+            break;
+        }
+        let task = TaskId::new(task_raw).map_err(|_| Error::Store("invalid task id".into()))?;
+        conn.execute(
+            "DELETE FROM events WHERE task_id = ?1 AND seq = ?2",
+            params![task.get(), seq],
+        )
+        .map_err(project_error)?;
+        conn.execute("UPDATE tasks SET omitted_through = CASE WHEN omitted_through < ?1 THEN ?1 ELSE omitted_through END WHERE id = ?2", params![seq, task.get()]).map_err(project_error)?;
+        genericize_task_copies(conn, task)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+fn prune_store(store: &mut Store, now: i64) -> Result<usize, Error> {
+    let (_, revision) = store.read(|_| Ok(()))?;
+    let (removed, _) = store.commit(revision, |tx| {
+        let retention = retention_from(tx)?;
+        prune_tx(tx, now, &retention)
+    })?;
+    Ok(removed)
+}
+
+fn clear_task_content(conn: &Connection, task: TaskId) -> Result<usize, Error> {
+    let task_record = fetch_task(conn, task)?;
+    let removed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE task_id = ?1",
+            params![task.get()],
+            |r| r.get(0),
+        )
+        .map_err(project_error)?;
+    conn.execute("DELETE FROM events WHERE task_id = ?1", params![task.get()])
+        .map_err(project_error)?;
+    let omitted = (task_record.next_seq - 1).max(0);
+    conn.execute("UPDATE tasks SET omitted_through = ?1, title = 'Task P' || id, title_origin_seq = NULL, title_origin_at = NULL WHERE id = ?2", params![omitted, task.get()]).map_err(project_error)?;
+    genericize_task_copies(conn, task)?;
+    // Explicit clearing removes every stored evidence copy, including any
+    // user-entered title, while preserving flags/tool names and usage.
+    conn.execute("UPDATE requests SET reason = 'Earlier request content omitted', origin_seq = NULL, origin_at = NULL WHERE turn_id IN (SELECT id FROM turns WHERE task_id = ?1)", params![task.get()]).map_err(project_error)?;
+    Ok(removed as usize)
+}
+
 pub(crate) fn derive_title(explicit: Option<&str>, prompt: &str) -> String {
     let raw = explicit.unwrap_or_else(|| prompt.lines().next().unwrap_or(""));
     let sanitized = sanitize_summary(raw);
@@ -1693,6 +2078,7 @@ fn insert_turn_and_prompt(
     sanitized_prompt: &crate::sanitize::Sanitized,
     raw_prompt: &str,
     now: i64,
+    title_origin_is_prompt: bool,
 ) -> Result<TurnId, Error> {
     let number: i64 = tx
         .query_row(
@@ -1708,7 +2094,7 @@ fn insert_turn_and_prompt(
     ).map_err(project_error)?;
     let turn_id =
         TurnId::new(tx.last_insert_rowid()).map_err(|_| Error::Store("invalid turn id".into()))?;
-    append_event_tx(
+    let prompt_seq = append_event_tx(
         tx,
         task_id,
         turn_id,
@@ -1718,6 +2104,13 @@ fn insert_turn_and_prompt(
         &sanitized_prompt.text,
         sanitized_prompt.truncated,
     )?;
+    if title_origin_is_prompt {
+        tx.execute(
+            "UPDATE tasks SET title_origin_seq = ?1, title_origin_at = ?2 WHERE id = ?3",
+            params![prompt_seq, now, task_id.get()],
+        )
+        .map_err(project_error)?;
+    }
     Ok(turn_id)
 }
 
