@@ -7,7 +7,7 @@ Covers: AC-22
 Builds: Event, Text, normalized observations; INV-4, INV-7
 Blocked by: 01
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at f11842e (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
