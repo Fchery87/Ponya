@@ -4,7 +4,8 @@ pub mod adapter;
 pub mod api;
 pub mod core;
 pub mod model;
+pub mod presets;
 pub mod sanitize;
 pub mod store;
 
-pub use core::Core;
+pub use core::{Clock, Core, ManualClock, SystemClock};
