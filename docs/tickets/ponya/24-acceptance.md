@@ -7,7 +7,7 @@ Covers: AC-32
 Builds: Desktop and core integration; INV-1–8
 Blocked by: 17, 18, 19, 21, 22, 23
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 2517859 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
