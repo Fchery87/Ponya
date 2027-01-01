@@ -7,7 +7,7 @@ Covers: AC-17, AC-18, AC-19, AC-21, AC-28, AC-31
 Builds: StructuredCLI adapter, validated presets and terminal evidence; INV-1–7
 Blocked by: 10, 12
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at ff94b35 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
