@@ -7,7 +7,7 @@ Covers: AC-9, AC-10, AC-11, AC-18, AC-19, AC-23, AC-25, AC-28
 Builds: Slint activity, overview, inspect; INV-4, INV-6
 Blocked by: 14, 16
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 07a0721 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
