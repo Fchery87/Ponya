@@ -1337,6 +1337,7 @@ mod tests {
         assert!(controller.view().notice.contains("already inactive"));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn seed_monitor_task(
         temp: &Temp,
         project: ProjectId,
