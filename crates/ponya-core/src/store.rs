@@ -39,6 +39,7 @@ impl Store {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
             .open("/dev/null")
             .map_err(store_err)?;
@@ -75,6 +76,7 @@ impl Store {
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .mode(0o600)
                 .custom_flags(O_NOFOLLOW)
                 .open(&db_path)
@@ -296,6 +298,7 @@ fn open_private_lock(path: &Path) -> Result<File, Error> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
         .custom_flags(O_NOFOLLOW)
         .open(path)
