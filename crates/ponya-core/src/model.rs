@@ -752,6 +752,7 @@ pub struct TaskDetail {
     pub task: Task,
     pub binding: Option<Binding>,
     pub turns: Vec<Turn>,
+    pub usage: Vec<Usage>,
     pub metrics: TaskMetrics,
     pub history_omitted: bool,
 }

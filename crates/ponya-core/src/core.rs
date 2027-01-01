@@ -821,8 +821,29 @@ impl Core {
                     }
                     changed_event = fetch_event(tx, task_id, seq).ok();
                 }
+                Observation::Usage(sample) => {
+                    if sample.observed_seq < 1 { return Ok(()); }
+                    let binding = fetch_binding(tx, task_id)?;
+                    let valid_scope = match sample.scope {
+                        crate::model::UsageScope::Turn => sample.scope_id.as_str() == turn_id.get().to_string(),
+                        crate::model::UsageScope::Session | crate::model::UsageScope::SessionWithChildren => binding.as_ref().is_some_and(|b| b.session_key.as_ref().is_some_and(|k| k == &sample.scope_id) || b.session_id.as_ref().is_some_and(|k| k == &sample.scope_id)),
+                        crate::model::UsageScope::Context | crate::model::UsageScope::Quota => true,
+                    };
+                    if !valid_scope { return Ok(()); }
+                    let changed = tx.execute(
+                        "INSERT INTO usage (task_id, scope, scope_id, metric, unit, basis, source, amount, observed_seq, partial) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                         ON CONFLICT(task_id, scope, scope_id, metric, unit, basis, source) DO UPDATE SET amount = excluded.amount, observed_seq = excluded.observed_seq, partial = excluded.partial WHERE excluded.observed_seq >= usage.observed_seq",
+                        params![task_id.get(), sample.scope.as_str(), sample.scope_id.as_str(), sample.metric.as_str(), sample.unit.as_str(), sample.basis.as_str(), sample.source.as_str(), sample.amount.as_str(), sample.observed_seq, if sample.partial { 1 } else { 0 }],
+                    ).map_err(project_error)?;
+                    if changed > 0 {
+                        let text = format!("Usage {} {} · {} · {}", sample.amount, sample.unit, sample.basis.as_str(), sample.scope.as_str());
+                        let clean = sanitize_summary(&text);
+                        let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "usage", &clean.text, clean.truncated)?;
+                        tx.execute("UPDATE turns SET last_live_at = ?1, elapsed_ms = CASE WHEN ?1 > started_at THEN ?1 - started_at ELSE 0 END WHERE id = ?2", params![now, turn_id.get()]).map_err(project_error)?;
+                        changed_event = fetch_event(tx, task_id, seq).ok();
+                    }
+                }
                 Observation::ReplayBoundary => {}
-                _ => {}
             }
             Ok(())
         })?;
@@ -841,12 +862,15 @@ impl Core {
                 let task = fetch_task(conn, task)?;
                 let binding = fetch_binding(conn, task.id)?;
                 let turns = fetch_turns(conn, task.id)?;
+                let usage = fetch_usage(conn, task.id)?;
+                let metrics = compute_metrics(&turns, &usage);
                 let history_omitted = task.omitted_through > 0;
                 Ok(TaskDetail {
                     task,
                     binding,
                     turns,
-                    metrics: TaskMetrics::default(),
+                    usage,
+                    metrics,
                     history_omitted,
                 })
             })
@@ -1539,7 +1563,6 @@ pub(crate) fn fetch_requests(conn: &Connection, turn: TurnId) -> Result<Vec<Requ
     rows.collect::<Result<Vec<_>, _>>().map_err(project_error)
 }
 
-#[allow(dead_code)]
 pub(crate) fn fetch_usage(conn: &Connection, task: TaskId) -> Result<Vec<Usage>, Error> {
     let mut statement = conn.prepare(
         "SELECT scope, scope_id, metric, unit, basis, source, amount, observed_seq, partial FROM usage WHERE task_id = ?1",
@@ -1744,6 +1767,146 @@ pub(crate) fn fetch_turn(conn: &Connection, turn_id: TurnId) -> Result<Turn, Err
         .into_iter()
         .find(|turn| turn.id == turn_id)
         .ok_or(Error::Missing)
+}
+
+fn basis_priority(basis: &crate::model::Basis) -> u8 {
+    match basis {
+        crate::model::Basis::Charged => 2,
+        crate::model::Basis::Reported => 1,
+        crate::model::Basis::Estimated => 0,
+    }
+}
+
+fn pick_usage<'a>(map: &mut BTreeMap<TurnId, &'a Usage>, usage: &'a Usage) {
+    let Ok(raw) = usage.scope_id.as_str().parse::<i64>() else {
+        return;
+    };
+    let Ok(turn) = TurnId::new(raw) else { return };
+    match map.get(&turn) {
+        Some(existing)
+            if existing.observed_seq > usage.observed_seq
+                || (existing.observed_seq == usage.observed_seq
+                    && basis_priority(&existing.basis) >= basis_priority(&usage.basis)) => {}
+        _ => {
+            map.insert(turn, usage);
+        }
+    }
+}
+
+fn add_amounts(rows: &[&Usage]) -> Option<crate::model::Decimal> {
+    let mut scale = 0usize;
+    for row in rows {
+        if let Some((_, fraction)) = row.amount.as_str().split_once('.') {
+            scale = scale.max(fraction.len());
+        }
+    }
+    let factor = 10i128.checked_pow(scale as u32)?;
+    let mut total = 0i128;
+    for row in rows {
+        let text = row.amount.as_str();
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let whole: i128 = whole.parse().ok()?;
+        let fraction_num: i128 = if fraction.is_empty() {
+            0
+        } else {
+            fraction.parse().ok()?
+        };
+        let fraction_factor = 10i128.checked_pow((scale - fraction.len()) as u32)?;
+        total = total.checked_add(
+            whole
+                .checked_mul(factor)?
+                .checked_add(fraction_num.checked_mul(fraction_factor)?)?,
+        )?;
+    }
+    let digits = total.to_string();
+    let text = if scale == 0 {
+        digits
+    } else {
+        let padded = format!("{digits:0>width$}", width = scale + 1);
+        let split = padded.len() - scale;
+        format!("{}.{}", &padded[..split], &padded[split..])
+    };
+    crate::model::Decimal::parse(text).ok()
+}
+
+pub(crate) fn compute_metrics(turns: &[Turn], usage: &[Usage]) -> TaskMetrics {
+    let mut tokens_by_turn = BTreeMap::new();
+    let mut actual_by_turn = BTreeMap::new();
+    let mut estimated_by_turn = BTreeMap::new();
+    for row in usage {
+        if row.scope != crate::model::UsageScope::Turn {
+            continue;
+        }
+        if row.metric == crate::model::Metric::Tokens && row.unit == "tokens" {
+            pick_usage(&mut tokens_by_turn, row);
+        } else if row.metric == crate::model::Metric::Cost {
+            match row.basis {
+                crate::model::Basis::Estimated => pick_usage(&mut estimated_by_turn, row),
+                _ => pick_usage(&mut actual_by_turn, row),
+            }
+        }
+    }
+    let mut metrics = TaskMetrics::default();
+    if !tokens_by_turn.is_empty() {
+        let mut total: i64 = 0;
+        let mut partial = tokens_by_turn.values().any(|row| row.partial);
+        for row in tokens_by_turn.values() {
+            match row.amount.as_str().parse::<i64>() {
+                Ok(value) if value >= 0 => total = total.saturating_add(value),
+                _ => partial = true,
+            }
+        }
+        if tokens_by_turn.len() < turns.len() {
+            partial = true;
+        }
+        metrics.tokens = Some(total);
+        metrics.tokens_partial = partial;
+    }
+    let sum_group = |rows: &BTreeMap<TurnId, &Usage>,
+                     check_coverage: bool|
+     -> (Option<crate::model::Decimal>, Option<String>, bool) {
+        if rows.is_empty() {
+            return (None, None, false);
+        }
+        let units: std::collections::BTreeSet<&str> =
+            rows.values().map(|row| row.unit.as_str()).collect();
+        let mut partial = rows.values().any(|row| row.partial);
+        if check_coverage && rows.len() < turns.len() {
+            partial = true;
+        }
+        if units.len() != 1 {
+            return (None, None, true);
+        }
+        let values: Vec<&Usage> = rows.values().copied().collect();
+        (
+            add_amounts(&values),
+            units.into_iter().next().map(str::to_owned),
+            partial,
+        )
+    };
+    let (cost, currency, cost_partial) = sum_group(&actual_by_turn, true);
+    metrics.cost = cost;
+    metrics.currency = currency;
+    metrics.cost_partial = cost_partial;
+    if !actual_by_turn.is_empty() {
+        metrics.cost_basis = Some(
+            if actual_by_turn
+                .values()
+                .all(|row| row.basis == crate::model::Basis::Charged)
+            {
+                crate::model::Basis::Charged
+            } else {
+                crate::model::Basis::Reported
+            },
+        );
+    }
+    let (estimated, _, _) = sum_group(&estimated_by_turn, false);
+    metrics.estimated_cost = estimated;
+    metrics.usage_complete = metrics.tokens.is_some()
+        && !metrics.tokens_partial
+        && metrics.cost.is_some()
+        && !metrics.cost_partial;
+    metrics
 }
 
 fn unavailable<T: Send + 'static>() -> BoxFuture<'static, Result<T, Error>> {
