@@ -36,6 +36,7 @@ export global AppData {
     in-out property <string> usage-cost;
     in-out property <string> path;
     in-out property <bool> can-stop;
+    in-out property <bool> can-reconcile;
     in-out property <bool> new-output;
     in-out property <bool> sidebar-visible: true;
     in-out property <string> overview;
@@ -54,6 +55,7 @@ export global Logic {
     callback model-click();
     callback effort-click();
     callback path-click();
+    callback reconcile();
     callback jump-latest();
     callback filter-changed(string);
 }
@@ -283,6 +285,11 @@ export component AppWindow inherits Window {
                     Text { text: AppData.project; color: #a1aabc; font-size: 13px; vertical-alignment: center; }
                     Text { text: "/"; color: #515b70; font-size: 13px; vertical-alignment: center; }
                     Text { text: AppData.title; color: #f0f0f2; font-size: 14px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    HeaderButton {
+                        label: "Check status";
+                        shown: AppData.can-reconcile;
+                        clicked => { Logic.reconcile(); }
+                    }
                     HeaderButton {
                         label: "◫";
                         shown: !root.compact;

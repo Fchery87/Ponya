@@ -1109,9 +1109,17 @@ fn usage_snapshots_replace_duplicate_stale_and_overlap_without_double_counting()
         9,
     ))
     .unwrap();
-    let detail = wait_metric(&core, receipt.task_id, |m| {
+    wait_metric(&core, receipt.task_id, |m| {
         m.tokens == Some(2500) && m.cost.is_some() && m.estimated_cost.is_some()
     });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while core.inspect_sync(receipt.task_id).unwrap().usage.len() < 6 {
+        if Instant::now() > deadline {
+            panic!("timed out waiting for all fixture usage rows");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let detail = core.inspect_sync(receipt.task_id).unwrap();
     let metrics = &detail.metrics;
     assert_eq!(
         metrics.tokens,

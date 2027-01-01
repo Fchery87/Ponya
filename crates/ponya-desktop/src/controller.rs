@@ -117,6 +117,7 @@ pub struct ViewModel {
     pub empty_title: String,
     pub empty_subtitle: String,
     pub new_output: bool,
+    pub can_reconcile: bool,
 }
 impl ViewModel {
     pub fn signature(&self) -> String {
@@ -623,6 +624,7 @@ impl Controller {
             empty_title: "What are we building?".into(),
             empty_subtitle: String::new(),
             new_output: false,
+            can_reconcile: false,
         };
         let mut prepared_notice = None;
         if let Some(prepared) = &self.prepared {
@@ -677,6 +679,7 @@ impl Controller {
             state,
             Some(TurnState::Running) | Some(TurnState::WaitingOnYou)
         );
+        view.can_reconcile = state == Some(TurnState::Unknown);
         view.agent = preset_name(&detail.task.preset);
         view.path = detail.task.dir.display().to_string();
         if let Some(turn) = &latest {
@@ -1193,6 +1196,121 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn stop_waits_for_confirmation_then_follow_up_reuses_the_exact_session() {
+        let (_temp, core) = setup(None);
+        let mut controller = Controller::new(core).unwrap();
+        controller.draft_changed("first message".into());
+        let first = controller.send().unwrap();
+        assert_eq!(controller.view().state_label, "Running");
+        let stopping = controller.stop().unwrap();
+        assert_eq!(stopping.state, TurnState::Stopping);
+        let view = controller.view();
+        assert!(
+            !view.can_stop,
+            "Stop is disabled while cancellation is pending"
+        );
+        assert_eq!(view.state_label, "Stopping…");
+        assert!(view.notice.contains("confirm cancellation"));
+        // Sending during stopping is refused and keeps the local draft.
+        controller.draft_changed("follow up after stop".into());
+        assert!(matches!(controller.send(), Err(Error::Busy)));
+        assert_eq!(
+            controller.draft_for(controller.selected),
+            "follow up after stop"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if controller.view().state_label == "Stopped" {
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!("stop did not confirm");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stopped_view = controller.view();
+        assert!(!stopped_view.can_stop);
+        assert_eq!(
+            stopped_view.draft, "follow up after stop",
+            "the follow-up draft survives Stop"
+        );
+        assert!(matches!(controller.stop(), Err(Error::Inactive)));
+        controller.draft_changed("follow up after stop".into());
+        let second = controller.send().unwrap();
+        assert_eq!(
+            second.task_id, first.task_id,
+            "follow-up stays in the same task"
+        );
+        assert_ne!(second.turn_id, first.turn_id);
+        assert_eq!(second.delivery, Delivery::Sent);
+        state_wait_completed(&mut controller);
+        let detail = controller.core.inspect_sync(first.task_id).unwrap();
+        assert_eq!(
+            detail.turns.len(),
+            2,
+            "one stopped turn and one explicit follow-up"
+        );
+        assert_eq!(controller.core.overview_sync(None).unwrap().tasks.len(), 1);
+    }
+
+    #[test]
+    fn unknown_turn_blocks_send_and_exposes_check_status() {
+        let (temp, core) = setup(None);
+        let mut controller = Controller::new(core).unwrap();
+        controller.draft_changed("make it uncertain".into());
+        let receipt = controller.send().unwrap();
+        state_wait_completed(&mut controller);
+        let conn = Connection::open(temp.root.join("state/history.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE turns SET state = 'unknown', partial = 1 WHERE id = ?1",
+            [receipt.turn_id.get()],
+        )
+        .unwrap();
+        drop(conn);
+        controller.select_session(receipt.task_id.get() as i32);
+        let view = controller.view();
+        assert_eq!(view.state_label, "Stop unconfirmed");
+        assert!(view.can_reconcile);
+        assert!(view.notice.contains("may still be working"));
+        assert!(!view.can_stop);
+        controller.draft_changed("do not send twice".into());
+        assert!(matches!(controller.send(), Err(Error::OwnershipUnknown)));
+        assert_eq!(
+            controller.draft_for(controller.selected),
+            "do not send twice"
+        );
+        assert_eq!(
+            controller
+                .core
+                .inspect_sync(receipt.task_id)
+                .unwrap()
+                .turns
+                .len(),
+            1
+        );
+        // The demo adapter's check is inconclusive; the turn must stay unknown and still show Check status.
+        let reconciled = controller.reconcile().unwrap();
+        assert_eq!(reconciled.state, TurnState::Unknown);
+        assert!(controller.view().can_reconcile);
+        assert!(matches!(controller.stop(), Err(Error::OwnershipUnknown)));
+    }
+
+    #[test]
+    fn stop_without_a_selected_turn_explains_inactive_and_new_chat_has_no_stop() {
+        let (_temp, core) = setup(None);
+        let mut controller = Controller::new(core).unwrap();
+        assert!(matches!(controller.stop(), Err(Error::Inactive)));
+        let view = controller.view();
+        assert!(view.notice.contains("no active turn"));
+        assert!(!view.can_stop);
+        controller.draft_changed("complete me".into());
+        controller.send().unwrap();
+        state_wait_completed(&mut controller);
+        assert!(matches!(controller.stop(), Err(Error::Inactive)));
+        assert!(controller.view().notice.contains("already inactive"));
     }
 
     #[test]
