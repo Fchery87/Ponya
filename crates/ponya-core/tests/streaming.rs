@@ -195,21 +195,23 @@ fn preset() -> Preset {
         effort: None,
     }
 }
-fn setup() -> (Temp, Core, Arc<Scripted>, ProjectId) {
+fn setup() -> (Temp, Core, Arc<Scripted>, ProjectId, Arc<ManualClock>) {
     let temp = Temp::new();
     let adapter = Scripted::new();
+    let clock = Arc::new(ManualClock::new(10_000));
     let core = Core::open_with_registry(
         &temp.state,
         vec![preset()],
         vec![adapter.clone() as Arc<dyn Adapter>],
-        Arc::new(ManualClock::new(10_000)),
+        clock.clone(),
     )
     .unwrap();
     let project = core
         .save_project_sync(None, "Store".into(), temp.dir())
         .unwrap();
-    (temp, core, adapter, project.id)
+    (temp, core, adapter, project.id, clock)
 }
+
 fn send(core: &Core, project: ProjectId, prompt: &str, seed: u128) -> SendReceipt {
     core.send_sync(
         Uuid::from_u128(seed),
@@ -239,7 +241,7 @@ fn wait_events(core: &Core, task: TaskId, count: usize) -> Vec<Event> {
 }
 #[test]
 fn two_streams_keep_order_and_stay_isolated_when_one_closes() {
-    let (temp, core, adapter, project) = setup();
+    let (temp, core, adapter, project, _clock) = setup();
     let tx1 = adapter.add_stream();
     let tx2 = adapter.add_stream();
     let first = send(&core, project, "first task", 1);
@@ -313,7 +315,7 @@ fn two_streams_keep_order_and_stay_isolated_when_one_closes() {
 
 #[test]
 fn replay_before_the_validated_boundary_is_discarded() {
-    let (_temp, core, adapter, project) = setup();
+    let (_temp, core, adapter, project, _clock) = setup();
     let tx = adapter.add_stream();
     let receipt = send(&core, project, "fresh work", 3);
     tx.send(Observation::Output {
@@ -359,7 +361,7 @@ fn replay_before_the_validated_boundary_is_discarded() {
 
 #[test]
 fn history_pagination_cursors_and_bounds_are_enforced() {
-    let (_temp, core, adapter, project) = setup();
+    let (_temp, core, adapter, project, _clock) = setup();
     let tx = adapter.add_stream();
     let receipt = send(&core, project, "paginate", 4);
     tx.send(Observation::ReplayBoundary).unwrap();
@@ -413,7 +415,7 @@ fn history_pagination_cursors_and_bounds_are_enforced() {
 
 #[test]
 fn subscription_catches_up_then_streams_live_events_without_gaps_or_duplicates() {
-    let (_temp, core, adapter, project) = setup();
+    let (_temp, core, adapter, project, _clock) = setup();
     let tx = adapter.add_stream();
     let receipt = send(&core, project, "subscribe", 5);
     tx.send(Observation::ReplayBoundary).unwrap();
@@ -474,7 +476,7 @@ fn subscription_catches_up_then_streams_live_events_without_gaps_or_duplicates()
 
 #[test]
 fn malformed_oversized_and_binary_events_are_bounded_while_another_stream_advances() {
-    let (_temp, core, adapter, project) = setup();
+    let (_temp, core, adapter, project, _clock) = setup();
     let bad = adapter.add_stream();
     let good = adapter.add_stream();
     let bad_receipt = send(&core, project, "bad stream", 6);
@@ -504,4 +506,218 @@ fn malformed_oversized_and_binary_events_are_bounded_while_another_stream_advanc
     assert_eq!(good_events[1].text, "healthy");
     assert!(!good_events[1].truncated);
     assert!(bad_events.iter().all(|e| !e.text.contains('\0')));
+}
+
+fn wait_terminal(core: &Core, task: TaskId) -> Turn {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(detail) = core.inspect_sync(task) {
+            if let Some(turn) = detail.turns.last() {
+                if turn.state.is_terminal() {
+                    return turn.clone();
+                }
+            }
+        }
+        if Instant::now() > deadline {
+            panic!("timed out waiting for terminal state");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn completed_turn_retains_final_response_claim_evidence_and_elapsed_time() {
+    let (_temp, core, adapter, project, clock) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "Review tests", 100);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    let events = wait_events(&core, receipt.task_id, 1);
+    assert_eq!(events[0].kind, EventKind::Prompt);
+    clock.advance(3_000);
+    tx.send(Observation::Terminal {
+        state: TurnState::Completed,
+        text: Some("12 tests passed. I changed src/export.rs.".into()),
+        reason: None,
+    })
+    .unwrap();
+    let turn = wait_terminal(&core, receipt.task_id);
+    assert_eq!(turn.state, TurnState::Completed);
+    assert_eq!(turn.ended_at, Some(13_000));
+    assert_eq!(turn.elapsed_ms, 3_000);
+    assert!(!turn.partial);
+    assert_eq!(
+        turn.final_text.as_deref(),
+        Some("12 tests passed. I changed src/export.rs.")
+    );
+    assert!(turn
+        .outcome
+        .iter()
+        .any(|e| matches!(e, Evidence::AgentClaim { text } if text.contains("12 tests passed"))));
+    assert!(
+        turn.outcome.contains(&Evidence::Unverified),
+        "a finished turn still labels the claim unverified"
+    );
+    let events = core.history_sync(receipt.task_id, 0, 50).unwrap().events;
+    assert!(events
+        .iter()
+        .any(|e| e.kind == EventKind::Output && e.text.contains("12 tests passed")));
+    let terminal_event = events.last().unwrap();
+    assert_eq!(terminal_event.kind, EventKind::State);
+    assert_eq!(terminal_event.text, "Turn finished");
+}
+
+#[test]
+fn failure_interruption_and_terminal_immutability_stay_distinct() {
+    let (_temp, core, adapter, project, clock) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "Fail this", 101);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    wait_events(&core, receipt.task_id, 1);
+    clock.advance(1_500);
+    tx.send(Observation::Terminal {
+        state: TurnState::Failed,
+        text: None,
+        reason: Some("Provider rejected the request".into()),
+    })
+    .unwrap();
+    let turn = wait_terminal(&core, receipt.task_id);
+    assert_eq!(turn.state, TurnState::Failed);
+    assert_eq!(turn.elapsed_ms, 1_500);
+    assert!(turn
+        .failure
+        .as_deref()
+        .unwrap_or("")
+        .contains("Provider rejected"));
+    assert!(turn
+        .outcome
+        .iter()
+        .any(|e| matches!(e, Evidence::Limitation { .. })));
+
+    let temp2 = Temp::new();
+    let adapter2 = Scripted::new();
+    let clock2 = Arc::new(ManualClock::new(20_000));
+    let core2 = Core::open_with_registry(
+        &temp2.state,
+        vec![preset()],
+        vec![adapter2.clone() as Arc<dyn Adapter>],
+        clock2.clone(),
+    )
+    .unwrap();
+    let project2 = core2
+        .save_project_sync(None, "Store".into(), temp2.dir())
+        .unwrap();
+    let tx2 = adapter2.add_stream();
+    let r2 = send(&core2, project2.id, "Interrupt", 102);
+    tx2.send(Observation::ReplayBoundary).unwrap();
+    tx2.send(Observation::Activity {
+        text: "working".into(),
+    })
+    .unwrap();
+    wait_events(&core2, r2.task_id, 2);
+    clock2.advance(400);
+    tx2.send(Observation::Output {
+        source: Source::Stdout,
+        text: "still working".into(),
+    })
+    .unwrap();
+    wait_events(&core2, r2.task_id, 3);
+    clock2.advance(600);
+    tx2.send(Observation::Terminal {
+        state: TurnState::Interrupted,
+        text: None,
+        reason: Some("Agent closed without final evidence".into()),
+    })
+    .unwrap();
+    let interrupted = wait_terminal(&core2, r2.task_id);
+    assert_eq!(interrupted.state, TurnState::Interrupted);
+    assert_eq!(
+        interrupted.elapsed_ms, 400,
+        "interrupted time freezes at the last live evidence"
+    );
+    assert!(interrupted.partial);
+    assert!(interrupted.outcome.contains(&Evidence::Unverified));
+
+    // Completed wins a tie and later terminal observations never rewrite it.
+    let temp3 = Temp::new();
+    let adapter3 = Scripted::new();
+    let core3 = Core::open_with_registry(
+        &temp3.state,
+        vec![preset()],
+        vec![adapter3.clone() as Arc<dyn Adapter>],
+        Arc::new(ManualClock::new(30_000)),
+    )
+    .unwrap();
+    let project3 = core3
+        .save_project_sync(None, "Store".into(), temp3.dir())
+        .unwrap();
+    let tx3 = adapter3.add_stream();
+    let r3 = send(&core3, project3.id, "Win race", 103);
+    tx3.send(Observation::ReplayBoundary).unwrap();
+    wait_events(&core3, r3.task_id, 1);
+    tx3.send(Observation::Terminal {
+        state: TurnState::Completed,
+        text: Some("Normal result".into()),
+        reason: None,
+    })
+    .unwrap();
+    let won = wait_terminal(&core3, r3.task_id);
+    assert_eq!(won.state, TurnState::Completed);
+    let _ = tx3.send(Observation::Terminal {
+        state: TurnState::Failed,
+        text: None,
+        reason: Some("late failure".into()),
+    });
+    let after = core3.inspect_sync(r3.task_id).unwrap();
+    assert_eq!(after.turns.last().unwrap().state, TurnState::Completed);
+    assert_eq!(
+        after.turns.last().unwrap().final_text.as_deref(),
+        Some("Normal result")
+    );
+}
+
+#[test]
+fn denial_is_preserved_alongside_a_successful_final_response() {
+    let (_temp, core, adapter, project, _clock) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "Run examples", 104);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    tx.send(Observation::Denial {
+        tool: Some("shell".into()),
+        reason: "command permission denied".into(),
+    })
+    .unwrap();
+    tx.send(Observation::Terminal {
+        state: TurnState::Completed,
+        text: Some("Could not run the examples; I reviewed them instead.".into()),
+        reason: None,
+    })
+    .unwrap();
+    let turn = wait_terminal(&core, receipt.task_id);
+    assert_eq!(turn.state, TurnState::Completed);
+    assert!(turn
+        .outcome
+        .iter()
+        .any(|e| matches!(e, Evidence::Denial { tool: Some(tool), .. } if tool == "shell")));
+    assert!(turn
+        .outcome
+        .iter()
+        .any(|e| matches!(e, Evidence::AgentClaim { text } if text.contains("Could not run"))));
+    assert!(turn.outcome.contains(&Evidence::Unverified));
+    let events = core.history_sync(receipt.task_id, 0, 50).unwrap().events;
+    assert!(events
+        .iter()
+        .any(|e| e.kind == EventKind::Tool && e.text.contains("Denied shell")));
+    let detail = core.inspect_sync(receipt.task_id).unwrap();
+    assert_eq!(detail.turns.len(), 1);
+    assert_eq!(
+        detail
+            .binding
+            .as_ref()
+            .unwrap()
+            .session_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "session-1"
+    );
 }
