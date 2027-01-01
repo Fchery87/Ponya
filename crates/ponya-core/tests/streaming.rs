@@ -2,6 +2,7 @@
 
 use ponya_core::adapter::{
     Adapter, AgentHandle, CheckResult, ConnectResult, ConnectTarget, ControlResult, Observation,
+    RequestResolution,
 };
 use ponya_core::api::{CoreEvent, Error, Target};
 use ponya_core::model::*;
@@ -80,6 +81,8 @@ struct Scripted {
     queue: Mutex<VecDeque<mpsc::Receiver<Observation>>>,
     connects: AtomicUsize,
     delivered: AtomicUsize,
+    cancels: AtomicUsize,
+    cancel_result: Mutex<ControlResult>,
 }
 impl Scripted {
     fn new() -> Arc<Self> {
@@ -87,7 +90,12 @@ impl Scripted {
             queue: Mutex::new(VecDeque::new()),
             connects: AtomicUsize::new(0),
             delivered: AtomicUsize::new(0),
+            cancels: AtomicUsize::new(0),
+            cancel_result: Mutex::new(ControlResult::Requested),
         })
+    }
+    fn set_cancel(&self, result: ControlResult) {
+        *self.cancel_result.lock().unwrap() = result;
     }
     fn add_stream(&self) -> mpsc::Sender<Observation> {
         let (tx, rx) = mpsc::channel();
@@ -175,8 +183,9 @@ impl Adapter for Scripted {
     ) -> Box<dyn Iterator<Item = Observation> + Send> {
         handle.observations()
     }
-    fn cancel(&self, handle: &Arc<dyn AgentHandle>, turn: &Turn) -> ControlResult {
-        handle.cancel(turn.id)
+    fn cancel(&self, _handle: &Arc<dyn AgentHandle>, _turn: &Turn) -> ControlResult {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        *self.cancel_result.lock().unwrap()
     }
     fn check(&self, _preset: &Preset, _binding: &Binding, _turn: &Turn) -> CheckResult {
         CheckResult::Inconclusive
@@ -720,4 +729,249 @@ fn denial_is_preserved_alongside_a_successful_final_response() {
             .as_str(),
         "session-1"
     );
+}
+
+fn wait_state(core: &Core, task: TaskId, state: TurnState) -> Turn {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(detail) = core.inspect_sync(task) {
+            if let Some(turn) = detail.turns.last() {
+                if turn.state == state {
+                    return turn.clone();
+                }
+            }
+        }
+        if Instant::now() > deadline {
+            panic!("timed out waiting for {state:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn permission_request_waits_dedupes_and_clears_with_evidence() {
+    let (_temp, core, adapter, project, clock) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "Run refund tests", 200);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    clock.advance(200);
+    tx.send(Observation::PermissionRequest {
+        key: Key::parse("perm-1").unwrap(),
+        kind: RequestKind::Permission,
+        reason: "run cargo test checkout::refunds".into(),
+    })
+    .unwrap();
+    let waiting = wait_state(&core, receipt.task_id, TurnState::WaitingOnYou);
+    assert_eq!(waiting.requests.len(), 1);
+    assert_eq!(
+        waiting.requests[0].reason,
+        "run cargo test checkout::refunds"
+    );
+    // Repeated notification for the same key stays a single request.
+    tx.send(Observation::PermissionRequest {
+        key: Key::parse("perm-1").unwrap(),
+        kind: RequestKind::Permission,
+        reason: "run cargo test checkout::refunds".into(),
+    })
+    .unwrap();
+    tx.send(Observation::Activity {
+        text: "still waiting".into(),
+    })
+    .unwrap();
+    let events = wait_events(&core, receipt.task_id, 4);
+    let requests = core.inspect_sync(receipt.task_id).unwrap().turns[0]
+        .requests
+        .clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        core.inspect_sync(receipt.task_id).unwrap().turns[0].state,
+        TurnState::WaitingOnYou
+    );
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.kind == EventKind::Request)
+            .count()
+            == 2,
+        "duplicate notification updates one row but is observable once per event"
+    );
+    // A denial resolves the request, clears waiting and keeps evidence.
+    tx.send(Observation::RequestResolved {
+        key: Key::parse("perm-1").unwrap(),
+        resolution: RequestResolution::Denied,
+    })
+    .unwrap();
+    let running = wait_state(&core, receipt.task_id, TurnState::Running);
+    assert!(running.requests.is_empty());
+    assert!(running
+        .outcome
+        .iter()
+        .any(|e| matches!(e, Evidence::Denial { tool: Some(tool), .. } if tool == "perm-1")));
+    tx.send(Observation::Terminal {
+        state: TurnState::Completed,
+        text: Some("Could not run tests; reviewed instead.".into()),
+        reason: None,
+    })
+    .unwrap();
+    let finished = wait_terminal(&core, receipt.task_id);
+    assert!(finished
+        .outcome
+        .iter()
+        .any(|e| matches!(e, Evidence::Denial { .. })));
+
+    // Expired request also becomes evidence and clears the wait.
+    let tx2 = adapter.add_stream();
+    let r2 = send(&core, project, "Ask then expire", 201);
+    tx2.send(Observation::ReplayBoundary).unwrap();
+    tx2.send(Observation::PermissionRequest {
+        key: Key::parse("q-1").unwrap(),
+        kind: RequestKind::Question,
+        reason: "choose a path".into(),
+    })
+    .unwrap();
+    wait_state(&core, r2.task_id, TurnState::WaitingOnYou);
+    tx2.send(Observation::RequestResolved {
+        key: Key::parse("q-1").unwrap(),
+        resolution: RequestResolution::Expired,
+    })
+    .unwrap();
+    let resumed = wait_state(&core, r2.task_id, TurnState::Running);
+    assert!(resumed
+        .outcome
+        .iter()
+        .any(|e| matches!(e, Evidence::ExpiredRequest { count: 1 })));
+}
+
+#[test]
+fn stop_targets_only_the_intended_turn_and_confirms_cancellation() {
+    let (_temp, core, adapter, project, clock) = setup();
+    let tx1 = adapter.add_stream();
+    let tx2 = adapter.add_stream();
+    let first = send(&core, project, "stop me", 202);
+    let second = send(&core, project, "leave me running", 203);
+    tx1.send(Observation::ReplayBoundary).unwrap();
+    tx2.send(Observation::ReplayBoundary).unwrap();
+    tx1.send(Observation::PermissionRequest {
+        key: Key::parse("perm-1").unwrap(),
+        kind: RequestKind::Permission,
+        reason: "run tests".into(),
+    })
+    .unwrap();
+    tx2.send(Observation::Output {
+        source: Source::Stdout,
+        text: "unaffected".into(),
+    })
+    .unwrap();
+    wait_state(&core, first.task_id, TurnState::WaitingOnYou);
+    wait_events(&core, second.task_id, 2);
+    clock.advance(500);
+    let stopping = core.stop_sync(first.task_id, first.turn_id).unwrap();
+    assert_eq!(stopping.state, TurnState::Stopping);
+    assert_eq!(stopping.stop_requested_at, Some(10_500));
+    assert_eq!(adapter.cancels.load(Ordering::SeqCst), 1);
+    // Late request cannot override stopping or enable a second Stop.
+    tx1.send(Observation::PermissionRequest {
+        key: Key::parse("late").unwrap(),
+        kind: RequestKind::Permission,
+        reason: "late".into(),
+    })
+    .unwrap();
+    let still_stopping = wait_state(&core, first.task_id, TurnState::Stopping);
+    assert!(!still_stopping.requests.iter().any(|r| r.key == "late"));
+    assert!(matches!(
+        core.stop_sync(first.task_id, first.turn_id),
+        Err(Error::Stopping)
+    ));
+    assert_eq!(adapter.cancels.load(Ordering::SeqCst), 1);
+    // Pending ACP permissions receive only cancelled when the user stops.
+    tx1.send(Observation::RequestResolved {
+        key: Key::parse("perm-1").unwrap(),
+        resolution: RequestResolution::Cancelled,
+    })
+    .unwrap();
+    tx1.send(Observation::Terminal {
+        state: TurnState::Killed,
+        text: None,
+        reason: Some("Cancelled by user".into()),
+    })
+    .unwrap();
+    let killed = wait_terminal(&core, first.task_id);
+    assert_eq!(killed.state, TurnState::Killed);
+    assert_eq!(killed.ended_at, Some(10_500));
+    assert!(!killed.partial);
+    assert!(killed.requests.is_empty());
+    assert!(matches!(
+        core.stop_sync(first.task_id, first.turn_id),
+        Err(Error::Inactive)
+    ));
+    // The other task and its stream continue.
+    tx2.send(Observation::Output {
+        source: Source::Stdout,
+        text: "still working".into(),
+    })
+    .unwrap();
+    let events2 = wait_events(&core, second.task_id, 3);
+    assert_eq!(events2.last().unwrap().text, "still working");
+    assert_eq!(
+        core.inspect_sync(second.task_id).unwrap().turns[0].state,
+        TurnState::Running
+    );
+    assert!(matches!(
+        core.stop_sync(TaskId(9999), first.turn_id),
+        Err(Error::Missing)
+    ));
+}
+
+#[test]
+fn stop_deadline_and_contact_loss_become_unknown_not_killed() {
+    let (_temp, core, adapter, project, clock) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "stop timeout", 204);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    wait_events(&core, receipt.task_id, 1);
+    clock.advance(500);
+    let stopping = core.stop_sync(receipt.task_id, receipt.turn_id).unwrap();
+    assert_eq!(stopping.state, TurnState::Stopping);
+    clock.advance(9_999);
+    assert_eq!(core.tick_deadlines_sync().unwrap(), 0);
+    assert_eq!(
+        core.inspect_sync(receipt.task_id).unwrap().turns[0].state,
+        TurnState::Stopping
+    );
+    clock.advance(1);
+    assert_eq!(core.tick_deadlines_sync().unwrap(), 1);
+    let unknown = core.inspect_sync(receipt.task_id).unwrap().turns[0].clone();
+    assert_eq!(unknown.state, TurnState::Unknown);
+    assert!(unknown.partial);
+    assert_eq!(
+        unknown.elapsed_ms, 500,
+        "duration freezes at last live evidence"
+    );
+    assert!(matches!(
+        core.stop_sync(receipt.task_id, receipt.turn_id),
+        Err(Error::OwnershipUnknown)
+    ));
+
+    // A stop that loses contact immediately is also unknown, never killed.
+    let temp2 = Temp::new();
+    let adapter2 = Scripted::new();
+    adapter2.set_cancel(ControlResult::ContactLost);
+    let core2 = Core::open_with_registry(
+        &temp2.state,
+        vec![preset()],
+        vec![adapter2.clone() as Arc<dyn Adapter>],
+        Arc::new(ManualClock::new(20_000)),
+    )
+    .unwrap();
+    let project2 = core2
+        .save_project_sync(None, "Store".into(), temp2.dir())
+        .unwrap();
+    let tx2 = adapter2.add_stream();
+    let r2 = send(&core2, project2.id, "lost cancel", 205);
+    tx2.send(Observation::ReplayBoundary).unwrap();
+    wait_events(&core2, r2.task_id, 1);
+    let lost = core2.stop_sync(r2.task_id, r2.turn_id).unwrap();
+    assert_eq!(lost.state, TurnState::Unknown);
+    assert!(lost.partial);
+    assert!(lost.outcome.is_empty());
 }
