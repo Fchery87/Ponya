@@ -36,6 +36,7 @@ export global AppData {
     in-out property <string> usage-cost;
     in-out property <string> path;
     in-out property <bool> can-stop;
+    in-out property <bool> new-output;
     in-out property <bool> sidebar-visible: true;
     in-out property <string> overview;
     in-out property <string> empty-title;
@@ -53,6 +54,7 @@ export global Logic {
     callback model-click();
     callback effort-click();
     callback path-click();
+    callback jump-latest();
     callback filter-changed(string);
 }
 
@@ -394,6 +396,22 @@ export component AppWindow inherits Window {
                     padding-top: 8px;
                     padding-bottom: 12px;
                     spacing: 7px;
+                    if AppData.new-output : HorizontalLayout {
+                        alignment: end;
+                        Rectangle {
+                            height: 28px;
+                            border-radius: 8px;
+                            background: #242d40;
+                            border-width: 1px;
+                            border-color: #ffffff26;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text { text: "↓ New output"; color: #f2c984; font-size: 12px; vertical-alignment: center; }
+                            }
+                            TouchArea { clicked => { Logic.jump-latest(); } }
+                        }
+                    }
                     if AppData.notice != "" : Rectangle {
                         height: noticeText.preferred-height + 20px;
                         background: #ffce8810;

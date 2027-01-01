@@ -116,6 +116,7 @@ pub struct ViewModel {
     pub filter: String,
     pub empty_title: String,
     pub empty_subtitle: String,
+    pub new_output: bool,
 }
 impl ViewModel {
     pub fn signature(&self) -> String {
@@ -167,6 +168,7 @@ pub struct Controller {
     selected: Option<TaskId>,
     drafts: HashMap<Option<TaskId>, String>,
     expanded: HashSet<(Option<TaskId>, i64)>,
+    seen_seq: HashMap<Option<TaskId>, i64>,
     filter: String,
     selection: Selection,
     prepared: Option<PreparedLaunch>,
@@ -201,6 +203,7 @@ impl Controller {
             selected: None,
             drafts: HashMap::new(),
             expanded: HashSet::new(),
+            seen_seq: HashMap::new(),
             filter: String::new(),
             selection: Selection::default(),
             prepared: None,
@@ -277,6 +280,7 @@ impl Controller {
         self.drafts.entry(self.selected).or_default();
         self.selection = Selection::default();
         self.last_error = None;
+        self.mark_seen();
         self.refresh_prepared();
     }
     pub fn new_chat(&mut self) {
@@ -284,6 +288,7 @@ impl Controller {
         self.drafts.entry(None).or_default();
         self.selection = Selection::default();
         self.last_error = None;
+        self.mark_seen();
         self.refresh_prepared();
     }
     pub fn draft_changed(&mut self, text: String) {
@@ -292,6 +297,16 @@ impl Controller {
     }
     pub fn filter_changed(&mut self, text: String) {
         self.filter = text;
+    }
+    fn mark_seen(&mut self) {
+        let seq = self
+            .selected
+            .and_then(|task| self.core.latest_event_seq_sync(task).ok())
+            .unwrap_or(0);
+        self.seen_seq.insert(self.selected, seq);
+    }
+    pub fn jump_to_latest(&mut self) {
+        self.mark_seen();
     }
     pub fn toggle_message(&mut self, id: i32) {
         let key = (self.selected, i64::from(id));
@@ -371,6 +386,7 @@ impl Controller {
                 self.selected = Some(receipt.task_id);
                 self.expanded.clear();
                 self.last_error = None;
+                self.mark_seen();
                 self.refresh_prepared();
                 Ok(receipt)
             }
@@ -606,6 +622,7 @@ impl Controller {
             filter: self.filter.clone(),
             empty_title: "What are we building?".into(),
             empty_subtitle: String::new(),
+            new_output: false,
         };
         let mut prepared_notice = None;
         if let Some(prepared) = &self.prepared {
@@ -638,6 +655,7 @@ impl Controller {
         if self.selected.is_none() {
             view.empty_subtitle = format!("Start a chat with {} in {}.", view.agent, view.path);
             view.notice = self.last_error.clone().unwrap_or(view.notice);
+            view.new_output = false;
             return view;
         }
         let task_id = self.selected.unwrap();
@@ -756,7 +774,8 @@ impl Controller {
                 meta: String::new().into(),
             });
         }
-        for event in events {
+        let events_last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+        for event in &events {
             let time = format_time(event.at);
             match event.kind {
                 EventKind::Prompt => messages.push(ChatRow {
@@ -811,6 +830,8 @@ impl Controller {
             }
         }
         view.messages = messages;
+        let latest_seq = events_last_seq;
+        view.new_output = latest_seq > self.seen_seq.get(&self.selected).copied().unwrap_or(0);
         view
     }
 }
@@ -820,6 +841,7 @@ mod tests {
     use super::*;
     use crate::demo::DemoAdapter;
     use ponya_core::adapter::Adapter;
+    use rusqlite::Connection;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1030,6 +1052,147 @@ mod tests {
             .unwrap()
             .tasks
             .is_empty());
+    }
+
+    fn seed_diagnostic(temp: &Temp, task: TaskId, text: &str) -> i64 {
+        let conn = Connection::open(temp.root.join("state/history.sqlite")).unwrap();
+        let (seq, turn): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE task_id = ?1",
+                [task.get()],
+                |r| r.get(0),
+            )
+            .map(|seq| (seq, 0))
+            .unwrap();
+        let turn = if turn == 0 {
+            conn.query_row(
+                "SELECT id FROM turns WHERE task_id = ?1 ORDER BY number DESC LIMIT 1",
+                [task.get()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        } else {
+            turn
+        };
+        conn.execute("INSERT INTO events (task_id, seq, turn_id, at, source, kind, text, truncated) VALUES (?1, ?2, ?3, 1, 'acp', 'diagnostic', ?4, 1)", rusqlite::params![task.get(), seq, turn, text]).unwrap();
+        conn.execute(
+            "UPDATE tasks SET next_seq = ?1 WHERE id = ?2",
+            rusqlite::params![seq + 1, task.get()],
+        )
+        .unwrap();
+        seq
+    }
+
+    #[test]
+    fn drafts_expansion_and_new_output_indicator_survive_background_diagnostics() {
+        let (temp, core) = setup(None);
+        let mut controller = Controller::new(core).unwrap();
+        controller.draft_changed("First task prompt".into());
+        let receipt = controller.send().unwrap();
+        state_wait_completed(&mut controller);
+        controller.jump_to_latest();
+        assert!(
+            !controller.view().new_output,
+            "acknowledging latest output clears the indicator"
+        );
+
+        // A late diagnostic from another stream must not steal focus or clear drafts.
+        let first_seq = seed_diagnostic(
+            &temp,
+            receipt.task_id,
+            "Simulated malformed diagnostic [unparsed]",
+        );
+        controller.draft_changed("draft for the first task".into());
+        let view = controller.view();
+        assert!(
+            view.new_output,
+            "new diagnostic arrives while the user is reading/writing"
+        );
+        assert_eq!(
+            view.selected_id,
+            receipt.task_id.get() as i32,
+            "selection stays on the task"
+        );
+        assert_eq!(view.draft, "draft for the first task");
+        let tool = view
+            .messages
+            .iter()
+            .find(|m| m.kind == "tool" && m.id == first_seq as i32)
+            .expect("diagnostic row");
+        assert!(!tool.expanded);
+        assert_eq!(tool.meta, "truncated");
+        controller.toggle_message(first_seq as i32);
+        assert!(
+            controller
+                .view()
+                .messages
+                .iter()
+                .find(|m| m.id == first_seq as i32)
+                .unwrap()
+                .expanded
+        );
+
+        let second_seq = seed_diagnostic(
+            &temp,
+            receipt.task_id,
+            "Another oversized output [truncated]",
+        );
+        let view = controller.view();
+        assert!(view.new_output);
+        assert!(
+            view.messages
+                .iter()
+                .find(|m| m.id == first_seq as i32)
+                .unwrap()
+                .expanded,
+            "expansion survives a later update"
+        );
+        assert!(view
+            .messages
+            .iter()
+            .any(|m| m.id == second_seq as i32 && m.kind == "tool"));
+        controller.jump_to_latest();
+        assert!(!controller.view().new_output);
+
+        // Drafts are local to each task/new-chat context.
+        controller.select_session(0);
+        controller.draft_changed("unsent new chat draft".into());
+        assert_eq!(controller.view().draft, "unsent new chat draft");
+        controller.select_session(receipt.task_id.get() as i32);
+        assert_eq!(controller.view().draft, "draft for the first task");
+        controller.select_session(0);
+        assert_eq!(controller.view().draft, "unsent new chat draft");
+
+        // Omitted history is visible as an explicit marker instead of a silent gap.
+        let conn = Connection::open(temp.root.join("state/history.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE tasks SET omitted_through = 2 WHERE id = ?1",
+            [receipt.task_id.get()],
+        )
+        .unwrap();
+        controller.select_session(receipt.task_id.get() as i32);
+        let view = controller.view();
+        assert!(view
+            .messages
+            .first()
+            .is_some_and(|m| m.kind == "history" && m.text.contains("Earlier output omitted")));
+    }
+
+    fn state_wait_completed(controller: &mut Controller) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let view = controller.view();
+            if view.state_label == "Turn finished" {
+                return;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "timed out waiting for completion: {} / {}",
+                    view.state_label, view.notice
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

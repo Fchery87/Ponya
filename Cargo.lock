@@ -3418,6 +3418,7 @@ name = "ponya-desktop"
 version = "0.1.0"
 dependencies = [
  "ponya-core",
+ "rusqlite",
  "slint",
  "slint-build",
  "uuid",

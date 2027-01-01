@@ -13,5 +13,8 @@ ponya-core = { path = "../ponya-core" }
 uuid.workspace = true
 slint.workspace = true
 
+[dev-dependencies]
+rusqlite.workspace = true
+
 [build-dependencies]
 slint-build = "=1.19.1"
