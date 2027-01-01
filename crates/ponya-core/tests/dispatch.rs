@@ -175,6 +175,8 @@ impl Adapter for Fake {
                 shared: self.shared.clone(),
             }),
             binding,
+            selected_model: None,
+            selected_effort: None,
         })
     }
     fn deliver(

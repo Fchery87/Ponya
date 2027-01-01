@@ -166,6 +166,8 @@ impl Adapter for Scripted {
                 closed: AtomicUsize::new(0),
             }),
             binding,
+            selected_model: None,
+            selected_effort: None,
         })
     }
     fn deliver(

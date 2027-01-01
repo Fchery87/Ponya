@@ -195,6 +195,8 @@ impl Adapter for ResumeAdapter {
                 receiver: Mutex::new(Some(rx)),
             }),
             binding,
+            selected_model: None,
+            selected_effort: None,
         })
     }
     fn deliver(
