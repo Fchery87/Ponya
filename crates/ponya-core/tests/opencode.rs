@@ -237,11 +237,14 @@ fn opencode_peer_selects_grouped_model_effort_and_records_scoped_cost() {
 }
 
 #[test]
-fn opencode_is_registered_by_default_and_agy_diagnostic_remains_until_its_ticket() {
+fn opencode_and_agy_are_registered_by_default_without_diagnostics() {
     let temp = Temp::new();
     let core = Core::open_sync(&temp.root.join("state")).unwrap();
     let presets = core.presets_sync().unwrap();
     assert!(presets.presets.iter().any(|p| p.id == "opencode"));
-    assert!(presets.diagnostics.iter().all(|d| !d.contains("opencode")));
-    assert!(presets.diagnostics.iter().any(|d| d.contains("agy")));
+    assert!(presets.presets.iter().any(|p| p.id == "agy"));
+    assert!(
+        presets.diagnostics.is_empty(),
+        "both first-party ACP adapters are registered"
+    );
 }

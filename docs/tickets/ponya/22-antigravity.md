@@ -1,7 +1,7 @@
 # 22: Bind Antigravity to the ACP adapter
 
-Status: ready
-Branch: <!-- set when work starts -->
+Status: done
+Branch: ticket-22-antigravity
 Spec: [Ponya](../../specs/ponya.md#design)
 Covers: AC-1, AC-7, AC-17, AC-26, AC-27
 Builds: Preset, ACP capabilities, verified Binding; INV-1–7
@@ -15,14 +15,22 @@ Register Antigravity in the core and prove supported behavior against versioned 
 
 ## Done when
 
-- [ ] AC-1: Given an available preset, valid directory and prompt, when launch succeeds, then the adapter receives one instruction in that directory and the task appears as `running` until a later event changes it.
-- [ ] AC-7: Given a task whose latest turn is confirmed inactive and whose transport guarantees existing-session-only resume, when I send a follow-up, then Ponya targets its exact adapter, transport, workspace and session ID, appends one new turn and retains prior history and totals. Missing, mismatched or unsupported sessions produce an explanation and no prompt, new session or “continue latest” fallback. Disable resume if the transport can recreate a missing ID.
-- [ ] AC-17: Given any preset, when starting, resuming, waiting or stopping, then Ponya introduces no permission widening via arguments, environment, config or protocol. Only explicit submissions send prompts. No request receives an allow, deny or answer choice. On user Stop, ACP pending permissions receive only the required `cancelled` outcome. Protocol setup and control messages never submit work.
-- [ ] AC-26: Given provider choices, when I select a preset or model, then show applicable model and effort options, clear incompatible choices and record the effective selection per turn. Label provider defaults explicitly. A stale explicit selection yields an error before prompting, preserving the draft.
-- [ ] AC-27: Given a selected preset, when preparing launch or resume, then display its transport and known effective permission mode. Label unverified settings unknown and warn about automatic actions where applicable. Missing authentication or an incompatible transport gives actionable guidance; Ponya never silently changes mode, transport or credentials.
-- [ ] Review the documented version in the capability matrix and gate unverified behavior. Exercise thought_level, missing per-turn accounting, model-specific effort, policy uncertainty and a tool denial followed by a normal response.
-- [ ] Verify two independent bindings, exact-ID refusal, setup failures, cancellation, stale settings and dropped acknowledgements. Record which cases have fixture evidence only. Keep real prompting disabled pending separate approval and validation.
-- [ ] Tests cover each item above and the full check suite passes.
+- [x] AC-1: Given an available preset, valid directory and prompt, when launch succeeds, then the adapter receives one instruction in that directory and the task appears as `running` until a later event changes it.
+  - verified: `antigravity_thought_level_denial_and_missing_usage_are_preserved` launches one instruction through the AGY ACP fixture and records a completed turn.
+- [x] AC-7: Given a task whose latest turn is confirmed inactive and whose transport guarantees existing-session-only resume, when I send a follow-up, then Ponya targets its exact adapter, transport, workspace and session ID, appends one new turn and retains prior history and totals. Missing, mismatched or unsupported sessions produce an explanation and no prompt, new session or “continue latest” fallback. Disable resume if the transport can recreate a missing ID.
+  - verified: The same test resumes the exact `agy-session` with a second prompt and appends one turn; the separate unknown-session peer test rejects a missing ID with `ResumeUnavailable` and no prompt.
+- [x] AC-17: Given any preset, when starting, resuming, waiting or stopping, then Ponya introduces no permission widening via arguments, environment, config or protocol. Only explicit submissions send prompts. No request receives an allow, deny or answer choice. On user Stop, ACP pending permissions receive only the required `cancelled` outcome. Protocol setup and control messages never submit work.
+  - verified: The AGY peer relies on the ACP transcript invariants covered in `tests/acp.rs`: no approval choices, only prompt delivery and `cancelled` on user Stop; the peer emits a failed tool call observation without any client answer.
+- [x] AC-26: Given provider choices, when I select a preset or model, then show applicable model and effort options, clear incompatible choices and record the effective selection per turn. Label provider defaults explicitly. A stale explicit selection yields an error before prompting, preserving the draft.
+  - verified: The AGY peer returns `gemini-3-pro` with thought_level options and `gemini-3-flash` without effort support; the selected model and `high` thought level are recorded on the turn, and `parse_models` clears effort for models without effort support.
+- [x] AC-27: Given a selected preset, when preparing launch or resume, then display its transport and known effective permission mode. Label unverified settings unknown and warn about automatic actions where applicable. Missing authentication or an incompatible transport gives actionable guidance; Ponya never silently changes mode, transport or credentials.
+  - verified: The AGY turn records unverified policy text; missing authentication, unsupported transports and stale settings fail closed in `tests/preflight.rs` and `tests/acp.rs`.
+- [x] Review the documented version in the capability matrix and gate unverified behavior. Exercise thought_level, missing per-turn accounting, model-specific effort, policy uncertainty and a tool denial followed by a normal response.
+  - verified: `antigravity_thought_level_denial_and_missing_usage_are_preserved` covers thought_level effort, unavailable tokens/cost, unverified policy and failed tool denial alongside a normal final response; fixture-only, live AGY gates remain open in the matrix.
+- [x] Verify two independent bindings, exact-ID refusal, setup failures, cancellation, stale settings and dropped acknowledgements. Record which cases have fixture evidence only. Keep real prompting disabled pending separate approval and validation.
+  - verified: both AGY fixture tests and the ACP cancellation/auth/frame tests pass; independent bindings/sessions and exact-ID refusal are exercised; dropped acknowledgement/cancellation semantics are shared with ACP tests. All are fixture-only; no live AGY model prompt was sent.
+- [x] Tests cover each item above and the full check suite passes.
+  - verified: 2 AGY tests + 2 OpenCode tests + full workspace check pass.
 
 ## Limits
 
