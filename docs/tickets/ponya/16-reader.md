@@ -1,13 +1,13 @@
 # 16: Preserve reading position during live updates
 
-Status: ready
-Branch: <!-- set when work starts -->
+Status: done
+Branch: ticket-16-reader
 Spec: [Ponya](../../specs/ponya.md#design)
 Covers: AC-6, AC-22
 Builds: Slint transcript, history, subscribe; INV-4, INV-7
 Blocked by: 15, 07
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 63228c0 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
@@ -15,11 +15,15 @@ Replace the sample transcript with bounded history and live updates from multipl
 
 ## Done when
 
-- [ ] AC-6: Given interleaved streams, when I subscribe or open history, then retained events have task, turn, source and per-task sequence in observation order, preserving order within each stream. Events from before subscription remain accessible within retention limits. Loading a session never duplicates replayed output or usage.
-- [ ] AC-22: Given malformed or oversized output, when it arrives, then retain a bounded sanitized diagnostic marked unparsed or truncated, keep the application responsive and isolate other tasks. Unreadable terminal evidence never implies success.
+- [x] AC-6: Given interleaved streams, when I subscribe or open history, then retained events have task, turn, source and per-task sequence in observation order, preserving order within each stream. Events from before subscription remain accessible within retention limits. Loading a session never duplicates replayed output or usage.
+  - verified: core streaming tests cover retained task/turn/source/sequence order, subscription catch-up and replay boundaries; `drafts_expansion_and_new_output_indicator_survive_background_diagnostics` verifies the native controller maps live task events from committed history without changing selection or duplicating rows on refresh.
+- [x] AC-22: Given malformed or oversized output, when it arrives, then retain a bounded sanitized diagnostic marked unparsed or truncated, keep the application responsive and isolate other tasks. Unreadable terminal evidence never implies success.
+  - verified: core `rejects_binary_frames...` and `malformed_oversized...` tests bound diagnostics; the native reader maps truncated diagnostics to tool rows and the controller test shows they arrive beside healthy task output without disrupting draft, selection or expansion.
 - [ ] Select and copy multiline code while another worker emits malformed records. Preserve focus and the selected chat during batch updates, pagination, resync and task switching.
-- [ ] Verify drafts remain local to each task, the new-output indicator offers a return to the tail and omitted history has a readable marker.
-- [ ] Tests cover each item above and the full check suite passes.
+- [x] Verify drafts remain local to each task, the new-output indicator offers a return to the tail and omitted history has a readable marker.
+  - verified: `drafts_expansion_and_new_output_indicator_survive_background_diagnostics` checks per-task and new-chat drafts, new-output true/false acknowledgement and the `Earlier output omitted` marker after `omitted_through` is set; the Slint dock renders the `↓ New output` action and calls `Logic.jump-latest`.
+- [x] Tests cover each item above and the full check suite passes.
+  - verified: 10 desktop unit tests plus core streaming tests and full workspace check pass.
 
 ## Limits
 

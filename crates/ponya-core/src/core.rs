@@ -1357,6 +1357,31 @@ impl Core {
         Ok(applied)
     }
 
+    pub fn latest_event_seq_sync(&self, task: TaskId) -> Result<i64, Error> {
+        let store = self.lock_store()?;
+        store
+            .read(|conn| {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM tasks WHERE id = ?1",
+                        params![task.get()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(project_error)?;
+                if exists.is_none() {
+                    return Err(Error::Missing);
+                }
+                conn.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_id = ?1",
+                    params![task.get()],
+                    |r| r.get(0),
+                )
+                .map_err(project_error)
+            })
+            .map(|(seq, _)| seq)
+    }
+
     pub fn history_sync(&self, task: TaskId, after: i64, limit: u16) -> Result<HistoryPage, Error> {
         if after < 0 || limit == 0 || limit > 500 {
             return Err(Error::Invalid(
