@@ -7,7 +7,7 @@ Covers: AC-12, AC-13, AC-14, AC-17
 Builds: Request, stop, cancel; INV-4–5
 Blocked by: 08
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 6a54b5c (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
