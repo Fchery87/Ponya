@@ -8,7 +8,8 @@ use crate::model::{
     AppliedHistoryChange, Binding, Capabilities, Conflict, Delivery, EffectiveSelection, Event,
     Evidence, HistoryChange, HistoryPage, HistoryPreview, ModelOption, PreparedLaunch, Preset,
     PresetList, Project, ProjectId, Request, RequestKind, Retention, Selection, SendReceipt, Task,
-    TaskDetail, TaskId, TaskSummary, Turn, TurnId, TurnState, Usage, UsageKey, WorkspaceOverview,
+    TaskDetail, TaskId, TaskMetrics, TaskSummary, Turn, TurnId, TurnState, Usage, UsageKey,
+    WorkspaceOverview,
 };
 use crate::presets::{default_presets, resolve_executable, validate_trusted_preset};
 use crate::sanitize::{sanitize_event, sanitize_summary};
@@ -706,6 +707,72 @@ impl Core {
                     tx.execute("UPDATE turns SET state = 'unknown', partial = 1, elapsed_ms = CASE WHEN last_live_at > started_at THEN last_live_at - started_at ELSE 0 END WHERE id = ?1", params![turn_id.get()]).map_err(project_error)?;
                     changed_event = fetch_event(tx, task_id, seq).ok();
                 }
+                Observation::Denial { tool, reason } => {
+                    let tool_clean = tool.as_deref().map(crate::sanitize::sanitize_tool_name).map(|s| s.text);
+                    let reason_clean = sanitize_summary(&reason).text;
+                    let mut outcome = turn.outcome.clone();
+                    outcome.insert(Evidence::Denial { tool: tool_clean.clone(), reason: reason_clean.clone() });
+                    let text = format!("Denied {}: {}", tool_clean.as_deref().unwrap_or("tool"), reason_clean);
+                    let clean = sanitize_event(&text);
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "tool", &clean.text, clean.truncated)?;
+                    let evidence_json = serde_json::to_string(&outcome).unwrap_or_else(|_| "[]".into());
+                    tx.execute("UPDATE turns SET evidence_json = ?1, evidence_origin_seq = ?2, evidence_origin_at = ?3, last_live_at = ?4, elapsed_ms = CASE WHEN ?4 > started_at THEN ?4 - started_at ELSE 0 END WHERE id = ?5", params![evidence_json, seq, now, now, turn_id.get()]).map_err(project_error)?;
+                    changed_event = fetch_event(tx, task_id, seq).ok();
+                }
+                Observation::Terminal { state, text, reason } => {
+                    if !matches!(state, TurnState::Completed | TurnState::Failed | TurnState::Killed | TurnState::Interrupted) {
+                        return Ok(());
+                    }
+                    let mut outcome = turn.outcome.clone();
+                    let had_requests = !turn.requests.is_empty();
+                    if had_requests { outcome.insert(Evidence::UnresolvedInput); }
+                    let mut final_text = None;
+                    let mut final_seq = None;
+                    let mut failure = None;
+                    let mut failure_seq = None;
+                    let mut elapsed = if state == TurnState::Interrupted {
+                        if turn.last_live_at > turn.started_at { turn.last_live_at - turn.started_at } else { 0 }
+                    } else if now > turn.started_at { now - turn.started_at } else { 0 };
+                    let mut partial = state == TurnState::Interrupted;
+                    let detail = reason.or(text.clone()).unwrap_or_default();
+                    if state == TurnState::Completed {
+                        if let Some(text) = text {
+                            let clean = sanitize_event(&text);
+                            if !clean.text.trim().is_empty() {
+                                let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "output", &clean.text, clean.truncated)?;
+                                outcome.insert(Evidence::AgentClaim { text: sanitize_summary(&clean.text).text });
+                                final_text = Some(clean.text);
+                                final_seq = Some(seq);
+                            }
+                        }
+                        outcome.insert(Evidence::Unverified);
+                    } else if state == TurnState::Failed {
+                        let clean = sanitize_summary(if detail.trim().is_empty() { "The agent reported a terminal failure." } else { &detail });
+                        let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "diagnostic", &clean.text, clean.truncated)?;
+                        failure = Some(clean.text.clone());
+                        failure_seq = Some(seq);
+                        outcome.insert(Evidence::Limitation { text: clean.text });
+                    } else if state == TurnState::Killed {
+                        let clean = sanitize_summary(if detail.trim().is_empty() { "Cancellation confirmed." } else { &detail });
+                        let seq = append_event_tx(tx, task_id, turn_id, now, "core", "state", &clean.text, clean.truncated)?;
+                        failure_seq = Some(seq);
+                    } else if state == TurnState::Interrupted {
+                        let clean = sanitize_summary(if detail.trim().is_empty() { "The turn ended without a final result." } else { &detail });
+                        let seq = append_event_tx(tx, task_id, turn_id, now, "core", "diagnostic", &clean.text, clean.truncated)?;
+                        failure_seq = Some(seq);
+                        outcome.insert(Evidence::Unverified);
+                    }
+                    let state_seq = append_event_tx(tx, task_id, turn_id, now, "core", "state", state.label(), false)?;
+                    let evidence_json = serde_json::to_string(&outcome).unwrap_or_else(|_| "[]".into());
+                    tx.execute(
+                        "UPDATE turns SET state = ?1, ended_at = ?2, elapsed_ms = ?3, partial = ?4, current = ?5, final_text = ?6, final_origin_seq = ?7, final_origin_at = ?8, failure = ?9, failure_origin_seq = ?10, failure_origin_at = ?11, evidence_json = ?12, evidence_origin_seq = ?13, evidence_origin_at = ?14 WHERE id = ?15",
+                        params![state.as_str(), now, elapsed, if partial { 1 } else { 0 }, state.label(), final_text, final_seq, final_seq.map(|_| now), failure, failure_seq, failure_seq.map(|_| now), evidence_json, state_seq, now, turn_id.get()],
+                    ).map_err(project_error)?;
+                    tx.execute("DELETE FROM requests WHERE turn_id = ?1", params![turn_id.get()]).map_err(project_error)?;
+                    let _ = &mut elapsed;
+                    let _ = &mut partial;
+                    changed_event = fetch_event(tx, task_id, state_seq).ok();
+                }
                 Observation::ReplayBoundary => {}
                 _ => {}
             }
@@ -717,6 +784,25 @@ impl Core {
             self.publish(CoreEvent::TaskChanged(task_id));
         }
         Ok(())
+    }
+
+    pub fn inspect_sync(&self, task: TaskId) -> Result<TaskDetail, Error> {
+        let store = self.lock_store()?;
+        store
+            .read(|conn| {
+                let task = fetch_task(conn, task)?;
+                let binding = fetch_binding(conn, task.id)?;
+                let turns = fetch_turns(conn, task.id)?;
+                let history_omitted = task.omitted_through > 0;
+                Ok(TaskDetail {
+                    task,
+                    binding,
+                    turns,
+                    metrics: TaskMetrics::default(),
+                    history_omitted,
+                })
+            })
+            .map(|(detail, _)| detail)
     }
 
     pub fn history_sync(&self, task: TaskId, after: i64, limit: u16) -> Result<HistoryPage, Error> {
@@ -1412,8 +1498,8 @@ impl CoreApi for Core {
     ) -> BoxFuture<'_, Result<WorkspaceOverview, Error>> {
         unavailable()
     }
-    fn inspect(&self, _task: TaskId) -> BoxFuture<'_, Result<TaskDetail, Error>> {
-        unavailable()
+    fn inspect(&self, task: TaskId) -> BoxFuture<'_, Result<TaskDetail, Error>> {
+        Box::pin(async move { self.inspect_sync(task) })
     }
     fn history(
         &self,
