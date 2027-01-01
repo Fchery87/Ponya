@@ -7,7 +7,7 @@ Covers: Shared prerequisite; delivery criteria are assigned to the dependent tic
 Builds: Slint presentation models, Event and Task snapshots; INV-4
 Blocked by: 01
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 448eb2a (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
