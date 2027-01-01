@@ -7,7 +7,7 @@ Covers: AC-1, AC-20, AC-21, AC-31
 Builds: Task, Binding, Turn, send, receipt, connect, deliver; INV-1–3
 Blocked by: 05
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at d08c26c (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
