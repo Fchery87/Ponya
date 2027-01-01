@@ -1,13 +1,13 @@
 # 05: Validate presets and preview launch settings
 
-Status: ready
-Branch: <!-- set when work starts -->
+Status: done
+Branch: ticket-05-preflight
 Spec: [Ponya](../../specs/ponya.md#design)
 Covers: AC-2, AC-3, AC-4
 Builds: Preset, Target, Selection, presets, prepare, probe; INV-2, INV-7
 Blocked by: 02, 03
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at a88774e (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
@@ -18,9 +18,12 @@ Prepare a project launch through a fake adapter and expose actionable errors bef
 - [ ] AC-2: Given an empty or whitespace-only prompt, when I launch, then the launch is rejected with a visible error and no task or subprocess is created.
 - [ ] AC-3: Given a working directory that does not exist or is not a directory, when I launch, then the launch is rejected with a visible error and no task or subprocess is created.
 - [ ] AC-4: Given a preset whose binary is missing from PATH, when I launch, then a visible error names the missing binary, no subprocess is started, and other running tasks are unaffected.
-- [ ] Reject empty sends, invalid paths and missing binaries before any spawn. Count spawns, tasks and prompts. Reject project configuration, unsafe PATH entries, unsupported arguments, permission overrides and unknown transports.
-- [ ] Exercise model-dependent effort, defaults, version changes, expired authentication and unverified policy. Preview conflicts by canonical directory; the probe sends zero prompts.
-- [ ] Tests cover each item above and the full check suite passes.
+- [x] Reject empty sends, invalid paths and missing binaries before any spawn. Count spawns, tasks and prompts. Reject project configuration, unsafe PATH entries, unsupported arguments, permission overrides and unknown transports.
+  - verified: `preflight_rejects_bad_directories_missing_binaries_and_permission_overrides`, `user_preset_file_rejects_permission_overrides_and_relative_config_is_trusted_only` and `no_external_preset_file_is_read_from_a_project_workspace`; no adapter connect occurred in preflight.
+- [x] Exercise model-dependent effort, defaults, version changes, expired authentication and unverified policy. Preview conflicts by canonical directory; the probe sends zero prompts.
+  - verified: `preflight_resolves_defaults_and_rejects_incompatible_or_stale_models`, `preflight_prefills_project_directory_and_warns_without_blocking_conflicts` and `preflight_resume_checks_exact_binding_support_and_previous_turn`; probe counts only, connect count zero.
+- [x] Tests cover each item above and the full check suite passes.
+  - verified: 7 preflight tests and full workspace check pass.
 
 ## Limits
 
