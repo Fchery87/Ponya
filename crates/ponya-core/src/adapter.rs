@@ -180,5 +180,5 @@ pub trait Adapter: Send + Sync {
         -> Box<dyn Iterator<Item = Observation> + Send>;
     fn cancel(&self, handle: &Arc<dyn AgentHandle>, turn: &Turn) -> ControlResult;
     /// Read-only status check that never submits a prompt or a permission choice.
-    fn check(&self, preset: &Preset, binding: &Binding, turn: &Turn) -> CheckResult;
+    fn check(&self, preset: &Preset, binding: &Binding, dir: &Path, turn: &Turn) -> CheckResult;
 }

@@ -19,7 +19,7 @@ use crate::store::{Revision, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -59,12 +59,14 @@ impl Clock for ManualClock {
 pub(crate) struct CoreInner {
     pub(crate) store: Mutex<Store>,
     pub(crate) presets: HashMap<String, Preset>,
+    pub(crate) preset_diagnostics: Vec<String>,
     pub(crate) adapters: HashMap<String, Arc<dyn Adapter>>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) handles: Mutex<HashMap<(TaskId, TurnId), Arc<dyn AgentHandle>>>,
     pub(crate) submissions: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     pub(crate) subscribers: Mutex<Vec<Subscriber>>,
     pub(crate) previews: Mutex<HashMap<Uuid, HistoryPreview>>,
+    pub(crate) suspend_sends: AtomicBool,
 }
 
 pub(crate) struct Subscriber {
@@ -80,11 +82,36 @@ pub struct Core {
 impl Core {
     /// Open with the shipped presets. Adapters are registered by tickets 20–23.
     pub fn open_sync(state_dir: &Path) -> Result<Self, Error> {
-        Self::open_with_registry(
+        let config_path = crate::presets::default_user_preset_path();
+        Self::open_sync_with_config(state_dir, config_path.as_deref())
+    }
+
+    /// Open with the built-in registries plus a trusted user preset file, if
+    /// present at `config_path`. Invalid entries become diagnostics; an
+    /// unreadable file fails closed with `Config`.
+    pub fn open_sync_with_config(
+        state_dir: &Path,
+        config_path: Option<&Path>,
+    ) -> Result<Self, Error> {
+        let mut presets = default_presets();
+        let mut diagnostics = Vec::new();
+        if let Some(path) = config_path {
+            let (user_presets, user_diagnostics) = crate::presets::load_presets_file(path)?;
+            diagnostics.extend(user_diagnostics);
+            for preset in user_presets {
+                if let Some(existing) = presets.iter_mut().find(|p| p.id == preset.id) {
+                    *existing = preset;
+                } else {
+                    presets.push(preset);
+                }
+            }
+        }
+        Self::open_with_registry_and_diagnostics(
             state_dir,
-            default_presets(),
+            presets,
             crate::default_adapters(),
             Arc::new(SystemClock),
+            diagnostics,
         )
     }
 
@@ -95,6 +122,16 @@ impl Core {
         presets: Vec<Preset>,
         adapters: Vec<Arc<dyn Adapter>>,
         clock: Arc<dyn Clock>,
+    ) -> Result<Self, Error> {
+        Self::open_with_registry_and_diagnostics(state_dir, presets, adapters, clock, Vec::new())
+    }
+
+    fn open_with_registry_and_diagnostics(
+        state_dir: &Path,
+        presets: Vec<Preset>,
+        adapters: Vec<Arc<dyn Adapter>>,
+        clock: Arc<dyn Clock>,
+        preset_diagnostics: Vec<String>,
     ) -> Result<Self, Error> {
         let mut store = Store::open_private_at(state_dir)?;
         prune_store(&mut store, clock.now_ms())?;
@@ -110,12 +147,14 @@ impl Core {
             inner: Arc::new(CoreInner {
                 store: Mutex::new(store),
                 presets: preset_map,
+                preset_diagnostics,
                 adapters: adapter_map,
                 clock,
                 handles: Mutex::new(HashMap::new()),
                 submissions: Mutex::new(HashMap::new()),
                 subscribers: Mutex::new(Vec::new()),
                 previews: Mutex::new(HashMap::new()),
+                suspend_sends: AtomicBool::new(false),
             }),
         })
     }
@@ -151,7 +190,7 @@ impl Core {
     pub fn presets_sync(&self) -> Result<PresetList, Error> {
         let mut presets: Vec<Preset> = self.inner.presets.values().cloned().collect();
         presets.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut diagnostics = Vec::new();
+        let mut diagnostics = self.inner.preset_diagnostics.clone();
         for preset in &presets {
             if !self.inner.adapters.contains_key(preset.adapter.as_str()) {
                 diagnostics.push(format!(
@@ -218,8 +257,7 @@ impl Core {
         })?;
         let preset = self.preset(preset_id.as_str())?;
         validate_trusted_preset(&preset)?;
-        validate_trusted_preset(&preset)?;
-        resolve_executable(&preset.executable, &dir)?;
+        let resolved_executable = resolve_executable(&preset.executable, &dir)?;
         let adapter = self.adapter(preset.adapter.as_str())?;
         let capabilities = adapter.probe(&preset, &dir, None)?;
         let effective = effective_selection(&capabilities, selection)?;
@@ -236,6 +274,7 @@ impl Core {
             dir,
             preset: preset.id,
             transport: preset.transport,
+            resolved_executable,
             capabilities,
             selection: effective,
             conflicts,
@@ -304,6 +343,11 @@ impl Core {
                 "the launch configuration no longer matches the recorded binding".into(),
             ));
         }
+        if !resolved_executable.is_absolute() {
+            return Err(Error::ResumeUnavailable(
+                "the executable could not be resolved to an absolute path".into(),
+            ));
+        }
         let adapter = self.adapter(preset.adapter.as_str())?;
         let capabilities = adapter.probe(&preset, &dir, Some(&binding))?;
         if !capabilities.supports_resume || !capabilities.existing_session_only {
@@ -317,6 +361,7 @@ impl Core {
             dir,
             preset: preset.id,
             transport: preset.transport,
+            resolved_executable,
             capabilities,
             selection: effective,
             conflicts,
@@ -424,6 +469,12 @@ impl Core {
         if prompt.trim().is_empty() {
             return Err(Error::Invalid("Enter a message to send.".into()));
         }
+        if self.inner.suspend_sends.load(Ordering::SeqCst) {
+            return Err(Error::Store(
+                "local history could not be saved after a send; restart Ponya before sending again"
+                    .into(),
+            ));
+        }
         let submission_lock = {
             let mut locks = self
                 .inner
@@ -493,13 +544,15 @@ impl Core {
         };
         let preset = self.preset(prepared.preset.as_str())?;
         let adapter = self.adapter(preset.adapter.as_str())?;
+        let mut spawn_preset = preset.clone();
+        spawn_preset.executable = prepared.resolved_executable.clone();
         let connect_target = match &kind {
             Kind::New { .. } => ConnectTarget::New {
-                preset: preset.clone(),
+                preset: spawn_preset.clone(),
                 dir: prepared.dir.clone(),
             },
             Kind::Resume { binding, .. } => ConnectTarget::Resume {
-                preset: preset.clone(),
+                preset: spawn_preset.clone(),
                 dir: prepared.dir.clone(),
                 binding: binding.clone(),
             },
@@ -587,32 +640,54 @@ impl Core {
         let delivery_result = adapter.deliver(&connected.handle, &turn, &prompt);
         let delivery = match delivery_result {
             Ok(value) => value,
-            Err(_) => Delivery::DefinitelyFailed,
+            // An adapter error after the durable commit cannot prove the
+            // provider did not receive any part of the instruction.
+            Err(_) => Delivery::Uncertain,
         };
         match delivery {
             Delivery::Sent => {
-                let mut store = self.lock_store()?;
-                let (_, revision) = store.read(|_| Ok(()))?;
-                store.commit(revision, |tx| {
-                    tx.execute(
-                        "UPDATE turns SET delivery = 'sent' WHERE id = ?1",
-                        params![turn_id.get()],
-                    )
-                    .map_err(project_error)?;
+                // Start monitoring before updating the delivery receipt: a
+                // persistence failure afterwards must not leave the live
+                // provider handle unobserved or allow a duplicate resend.
+                let registered = (|| -> Result<(), Error> {
+                    self.inner
+                        .handles
+                        .lock()
+                        .map_err(|_| Error::Store("handle map poisoned".into()))?
+                        .insert((task_id, turn_id), connected.handle.clone());
+                    self.spawn_worker(task_id, turn_id, adapter.clone(), connected.handle.clone());
                     Ok(())
-                })?;
-                let worker_handle = connected.handle.clone();
-                self.inner
-                    .handles
-                    .lock()
-                    .map_err(|_| Error::Store("handle map poisoned".into()))?
-                    .insert((task_id, turn_id), connected.handle);
-                self.spawn_worker(task_id, turn_id, adapter, worker_handle);
+                })();
+                if let Err(error) = registered {
+                    self.inner.suspend_sends.store(true, Ordering::SeqCst);
+                    connected.handle.close();
+                    return Err(error);
+                }
+                let record = (|| -> Result<(), Error> {
+                    let mut store = self.lock_store()?;
+                    let (_, revision) = store.read(|_| Ok(()))?;
+                    store.commit(revision, |tx| {
+                        tx.execute(
+                            "UPDATE turns SET delivery = 'sent' WHERE id = ?1",
+                            params![turn_id.get()],
+                        )
+                        .map_err(project_error)?;
+                        Ok(())
+                    })?;
+                    Ok(())
+                })();
+                if let Err(error) = record {
+                    self.inner.suspend_sends.store(true, Ordering::SeqCst);
+                    return Err(error);
+                }
                 self.publish(CoreEvent::TaskChanged(task_id));
             }
             Delivery::DefinitelyFailed | Delivery::Uncertain => {
                 connected.handle.close();
-                self.record_dispatch_failure(task_id, turn_id, delivery, now)?;
+                if let Err(error) = self.record_dispatch_failure(task_id, turn_id, delivery, now) {
+                    self.inner.suspend_sends.store(true, Ordering::SeqCst);
+                    return Err(error);
+                }
             }
         }
         let _ = self.prune_now_sync();
@@ -1001,11 +1076,14 @@ impl Core {
             let adapter = self.adapter(preset.adapter.as_str())?;
             let (_, revision) = store.read(|_| Ok(()))?;
             store.commit(revision, |tx| {
-                append_event_tx(tx, task_id, turn_id, now, "core", "state", "Stop requested", false)?;
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE turns SET state = 'stopping', stop_requested_at = ?1, last_live_at = ?1, elapsed_ms = CASE WHEN ?1 > started_at THEN ?1 - started_at ELSE 0 END WHERE id = ?2 AND state IN ('running','waiting-on-you')",
                     params![now, turn_id.get()],
                 ).map_err(project_error)?;
+                if changed == 0 {
+                    return Err(Error::StaleTurn);
+                }
+                append_event_tx(tx, task_id, turn_id, now, "core", "state", "Stop requested", false)?;
                 Ok(())
             })?;
             (task, turn, handle, adapter)
@@ -1117,7 +1195,7 @@ impl Core {
         })?;
         let adapter = self.adapter(preset.adapter.as_str())?;
         let now = self.now_ms();
-        match adapter.check(&preset, &binding, &turn) {
+        match adapter.check(&preset, &binding, &task.dir, &turn) {
             CheckResult::Inconclusive => Ok(turn),
             CheckResult::Terminal {
                 state,
@@ -1169,8 +1247,10 @@ impl Core {
                 let mut store = self.lock_store()?;
                 let (_, revision) = store.read(|_| Ok(()))?;
                 let mut changed = None;
+                let mut restored_stopping = false;
                 store.commit(revision, |tx| {
                     let old = fetch_turn(tx, turn_id)?;
+                    restored_stopping = old.stop_requested_at.is_some();
                     let state = if old.stop_requested_at.is_some() {
                         TurnState::Stopping
                     } else if waiting {
@@ -1195,12 +1275,25 @@ impl Core {
                         .handles
                         .lock()
                         .map_err(|_| Error::Store("handle map poisoned".into()))?
-                        .insert((task_id, turn_id), handle);
+                        .insert((task_id, turn_id), handle.clone());
+                    self.spawn_worker(task_id, turn_id, adapter.clone(), handle);
                 }
                 drop(store);
                 if let Some(event) = changed {
                     self.publish_event(task_id, &event);
                     self.publish(CoreEvent::TaskChanged(task_id));
+                }
+                if restored_stopping {
+                    // A restored stopping turn still needs its confirmation
+                    // deadline; never replay the cancellation on startup.
+                    let weak = Arc::downgrade(&self.inner);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(10_000));
+                        if let Some(inner) = weak.upgrade() {
+                            let core = Core { inner };
+                            let _ = core.tick_deadlines_sync();
+                        }
+                    });
                 }
                 self.read_turn(task_id, turn_id)
             }
@@ -2411,12 +2504,6 @@ pub(crate) fn compute_metrics(turns: &[Turn], usage: &[Usage]) -> TaskMetrics {
     metrics
 }
 
-fn unavailable<T: Send + 'static>() -> BoxFuture<'static, Result<T, Error>> {
-    Box::pin(std::future::ready(Err(Error::Store(
-        "this core operation is not available in this slice".into(),
-    ))))
-}
-
 impl CoreApi for Core {
     fn open(state_dir: PathBuf) -> BoxFuture<'static, Result<Self, Error>>
     where
@@ -2489,15 +2576,12 @@ impl CoreApi for Core {
     }
     fn preview_history(
         &self,
-        _change: HistoryChange,
+        change: HistoryChange,
     ) -> BoxFuture<'_, Result<HistoryPreview, Error>> {
-        unavailable()
+        Box::pin(async move { self.preview_history_sync(change) })
     }
-    fn confirm_history(
-        &self,
-        _preview: Uuid,
-    ) -> BoxFuture<'_, Result<AppliedHistoryChange, Error>> {
-        unavailable()
+    fn confirm_history(&self, preview: Uuid) -> BoxFuture<'_, Result<AppliedHistoryChange, Error>> {
+        Box::pin(async move { self.confirm_history_sync(preview) })
     }
 }
 

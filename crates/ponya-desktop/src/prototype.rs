@@ -68,7 +68,17 @@ impl DemoSession {
             _ => "Ready",
         }
     }
+    fn marker(&self) -> &'static str {
+        match self.state.as_str() {
+            "running" => "▶",
+            "completed" | "done" => "✓",
+            "waiting-on-you" | "wait" | "stopping" | "stopped" => "!",
+            "lost" | "failed" | "denied" | "unavailable" | "gone" => "?",
+            _ => "+",
+        }
+    }
     fn row(&self, current: bool) -> SessionRow {
+        let marker = self.marker();
         SessionRow {
             id: self.id,
             title: self.title.clone().into(),
@@ -76,6 +86,7 @@ impl DemoSession {
             tone: self.tone(),
             current,
             age: if self.running { "now" } else { "2m" }.into(),
+            marker: marker.into(),
         }
     }
 }
@@ -203,6 +214,7 @@ fn set_header(ui: &AppWindow, state: &State) {
     data.set_usage_tokens(format!("{} · {}", s.tokens, s.elapsed).into());
     data.set_usage_cost(s.cost.clone().into());
     data.set_path(s.path.clone().into());
+    data.set_transport("ACP · CLI permissions unverified".into());
     data.set_can_stop(s.can_stop);
     data.set_empty_title("What are we building?".into());
     data.set_empty_subtitle(format!("Start a chat with {} in {}.", s.agent, s.path).into());

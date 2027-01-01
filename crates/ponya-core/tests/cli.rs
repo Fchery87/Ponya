@@ -28,7 +28,7 @@ elif mode == "exitfail":
     print("fatal diagnostic", file=sys.stderr, flush=True)
     sys.exit(7)
 elif mode == "malformed":
-    print("{broken json line", flush=True)
+    print("{broken json line cli-secret-ABCDEF", flush=True)
 elif mode == "waiting":
     send({"type":"result","status":"waiting","text":"needs approval for examples"})
 elif mode == "softdeny":
@@ -209,7 +209,10 @@ fn exit_zero_with_unreadable_or_missing_result_never_implies_success() {
     assert!(turn.outcome.contains(&Evidence::Unverified));
     assert!(events.iter().any(|e| e.kind == EventKind::Diagnostic
         && e.truncated
-        && e.text.contains("invalid structured CLI JSON")));
+        && e.text.contains("invalid structured CLI JSON frame")));
+    assert!(events
+        .iter()
+        .all(|e| !e.text.contains("cli-secret-ABCDEF") && !e.text.contains("broken json line")));
 }
 
 #[test]
@@ -257,7 +260,7 @@ fn structured_cli_adapters_are_registered_for_explicit_presets() {
         assert!(keys.iter().any(|k| k == key), "missing adapter {key}");
     }
     let temp = Temp::new();
-    let core = Core::open_sync(&temp.root.join("state")).unwrap();
+    let core = Core::open_sync_with_config(&temp.root.join("state"), None).unwrap();
     assert!(core.presets_sync().unwrap().diagnostics.is_empty());
 }
 

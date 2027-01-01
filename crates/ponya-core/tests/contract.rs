@@ -368,7 +368,13 @@ fn interfaces_compile_against_a_minimal_fake_adapter_and_core() {
         fn cancel(&self, handle: &Arc<dyn AgentHandle>, turn: &Turn) -> ControlResult {
             handle.cancel(turn.id)
         }
-        fn check(&self, _preset: &Preset, _binding: &Binding, _turn: &Turn) -> CheckResult {
+        fn check(
+            &self,
+            _preset: &Preset,
+            _binding: &Binding,
+            _dir: &Path,
+            _turn: &Turn,
+        ) -> CheckResult {
             CheckResult::Inconclusive
         }
     }

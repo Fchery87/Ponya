@@ -65,6 +65,22 @@ pub fn default_presets() -> Vec<Preset> {
     ]
 }
 
+/// Trusted per-user preset configuration. Workspace files are never consulted.
+pub fn default_user_preset_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })?;
+    if !base.is_absolute() {
+        return None;
+    }
+    Some(base.join("ponya").join("presets.json"))
+}
+
 /// Load only the documented trusted configuration path. Invalid entries are
 /// reported as diagnostics and skipped; unreadable files fail closed.
 pub fn load_presets_file(path: &Path) -> Result<(Vec<Preset>, Vec<String>), Error> {
@@ -133,7 +149,6 @@ fn validate_args<'a>(
     args: impl IntoIterator<Item = &'a str>,
     transport: Transport,
 ) -> Result<(), Error> {
-    let mut has_prompt_flag = false;
     for arg in args {
         let lower = arg.to_lowercase();
         if WIDENING_FLAGS
@@ -149,15 +164,19 @@ fn validate_args<'a>(
         if arg.contains('\0') {
             return Err(Error::BadPreset("argument contains a NUL byte".into()));
         }
-        if arg == "--prompt" || arg == "-p" {
-            has_prompt_flag = true;
+        // Prompts travel literally over stdin in Ponya; preset flags that embed
+        // prompts could otherwise inject hidden work during setup.
+        let prompt_flag = lower == "-p"
+            || lower == "--prompt"
+            || lower.starts_with("--prompt=")
+            || lower.starts_with("-p=");
+        if prompt_flag {
+            return Err(Error::BadPreset(
+                "presets must send prompts over stdin, not prompt flags".into(),
+            ));
         }
     }
-    if transport == Transport::Acp && has_prompt_flag {
-        return Err(Error::BadPreset(
-            "ACP presets must not carry one-shot prompt flags".into(),
-        ));
-    }
+    let _ = transport;
     Ok(())
 }
 

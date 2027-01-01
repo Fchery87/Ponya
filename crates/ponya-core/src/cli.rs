@@ -55,31 +55,42 @@ struct CliHandle {
 
 impl AgentHandle for CliHandle {
     fn deliver(&self, turn: &Turn, prompt: &str) -> Result<Delivery, Error> {
-        let mut child = Command::new(&self.preset.executable)
+        let mut child = match Command::new(&self.preset.executable)
             .args(&self.preset.args)
             .current_dir(&self.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| Error::SetupFailed("the structured CLI could not be started".into()))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::SetupFailed("CLI stdin unavailable".into()))?;
-        stdin
-            .write_all(prompt.as_bytes())
-            .map_err(|_| Error::SetupFailed("CLI stdin could not be written".into()))?;
+        {
+            Ok(child) => child,
+            Err(_) => return Ok(Delivery::DefinitelyFailed),
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Delivery::DefinitelyFailed);
+        };
+        if stdin.write_all(prompt.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Delivery::Uncertain);
+        }
         drop(stdin);
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::SetupFailed("CLI stdout unavailable".into()))?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Delivery::Uncertain);
+        };
         let stderr = child.stderr.take();
-        *self
-            .child
-            .lock()
-            .map_err(|_| Error::Store("CLI child lock poisoned".into()))? = Some(child);
+        match self.child.lock() {
+            Ok(mut slot) => *slot = Some(child),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(Delivery::Uncertain);
+            }
+        }
         let tx = self.sender.clone();
         let child_slot = self.child.clone();
         let cancelled = self.cancelled.clone();
@@ -143,10 +154,8 @@ impl AgentHandle for CliHandle {
                     continue;
                 }
                 let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-                    let preview =
-                        String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).into_owned();
                     let _ = tx.send(Observation::Malformed {
-                        text: format!("invalid structured CLI JSON: {preview}"),
+                        text: format!("invalid structured CLI JSON frame ({} bytes)", bytes.len()),
                     });
                     continue;
                 };
@@ -438,7 +447,13 @@ impl Adapter for CliAdapter {
     fn cancel(&self, handle: &Arc<dyn AgentHandle>, turn: &Turn) -> ControlResult {
         handle.cancel(turn.id)
     }
-    fn check(&self, _preset: &Preset, _binding: &Binding, _turn: &Turn) -> CheckResult {
+    fn check(
+        &self,
+        _preset: &Preset,
+        _binding: &Binding,
+        _dir: &Path,
+        _turn: &Turn,
+    ) -> CheckResult {
         CheckResult::Inconclusive
     }
 }

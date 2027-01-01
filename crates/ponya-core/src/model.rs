@@ -847,6 +847,7 @@ pub struct PreparedLaunch {
     pub dir: PathBuf,
     pub preset: Key,
     pub transport: Transport,
+    pub resolved_executable: PathBuf,
     pub capabilities: Capabilities,
     pub selection: EffectiveSelection,
     pub conflicts: Vec<Conflict>,

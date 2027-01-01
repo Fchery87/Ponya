@@ -31,3 +31,20 @@ Raw report (1280 × 700):
 - Selected history fixture: 10,000 virtualized ListView rows (model load 3.35 ms)
 - Dropped updates: 0; measured wall time: 0.69 s
 ```
+
+## Ticket 24 re-run and native acceptance
+
+Date: 2027-01-01. Same harness/CPU (`./target/debug/ponya-desktop --trial`, Wayland `wayland-1`, Intel Pentium Silver N5030). Synthetic data only; no provider, credential or model turn.
+
+| Scale / window | Window px | Dispatch p95 | 10k rows model load | RSS plateau | Wall time |
+|---|---|---|---|---|---|
+| 1.00 | 1280 × 840 | 0.53 ms | 3.38 ms | ~110 MiB | 1.55 s |
+| 1.50 | 1280 px wide | 0.41 ms | 3.05 ms | ~110 MiB | 0.79 s |
+| 2.00 | 1280 px wide | 0.42 ms | 3.21 ms | ~110 MiB | 0.78 s |
+| 1.00 narrow | 520 × 700 | 0.41 ms | 3.35 ms | ~110 MiB | 0.84 s |
+
+All modelled 600 s / 6 streams / 3,600 events; RSS stayed flat after the first render; 0 dropped updates in the synchronous trial model. Raw reports are disposable under `/tmp/opencode/ponya-trial-24*.md`.
+
+Native core-backed workspace smoke (`./target/debug/ponya-desktop --demo`, Hyprland/Wayland, scale 1.0, 1280 × 700, synthetic in-process adapter): the window opened with project rail, composer, footer and empty state; initial focus was in the composer; typing and Enter sent one running turn; the rail showed a glyph and `Running`, then `Turn finished`; Tab ×4 focused Stop and Return transitioned `Stopping…` → `Stopped`; composer focus was restored; a follow-up draft survived and Enter appended a second turn while the `↓ New output` indicator allowed returning to the tail. ACP/CLI footer text came from the prepared transport, and the preset button cycled the registered provider on a new chat. Screenshots/OCR output were inspected outside the repository (`/tmp/opencode/demo24-*.png`).
+
+Unverified manual checks remain: native clipboard copy/selection, pointer-to-paint latency, screen-reader speech output, and the core-backed window (rather than the prototype) at 150%/200% scale and 520 px width. The Slint trial continues to validate layout/scale/load only; it does not establish live provider behavior.

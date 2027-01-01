@@ -218,7 +218,13 @@ impl Adapter for ResumeAdapter {
     fn cancel(&self, _handle: &Arc<dyn AgentHandle>, _turn: &Turn) -> ControlResult {
         ControlResult::Requested
     }
-    fn check(&self, _preset: &Preset, _binding: &Binding, _turn: &Turn) -> CheckResult {
+    fn check(
+        &self,
+        _preset: &Preset,
+        _binding: &Binding,
+        _dir: &Path,
+        _turn: &Turn,
+    ) -> CheckResult {
         CheckResult::Inconclusive
     }
 }

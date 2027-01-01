@@ -189,7 +189,13 @@ impl Adapter for Scripted {
         self.cancels.fetch_add(1, Ordering::SeqCst);
         *self.cancel_result.lock().unwrap()
     }
-    fn check(&self, _preset: &Preset, _binding: &Binding, _turn: &Turn) -> CheckResult {
+    fn check(
+        &self,
+        _preset: &Preset,
+        _binding: &Binding,
+        _dir: &Path,
+        _turn: &Turn,
+    ) -> CheckResult {
         CheckResult::Inconclusive
     }
 }

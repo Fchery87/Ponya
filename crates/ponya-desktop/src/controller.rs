@@ -25,6 +25,25 @@ fn tone_for(state: Option<TurnState>) -> Color {
         None => color(0xf2c984),
     }
 }
+fn state_marker(state: Option<TurnState>) -> &'static str {
+    match state {
+        Some(TurnState::Running) => "▶",
+        Some(TurnState::WaitingOnYou) => "!",
+        Some(TurnState::Stopping) => "…",
+        Some(TurnState::Completed) => "✓",
+        Some(TurnState::Failed) => "✕",
+        Some(TurnState::Killed) => "■",
+        Some(TurnState::Interrupted) => "!",
+        Some(TurnState::Unknown) => "?",
+        None => "+",
+    }
+}
+fn transport_note(transport: Transport) -> &'static str {
+    match transport {
+        Transport::Acp => "ACP · CLI permissions unverified",
+        Transport::StructuredCli => "Structured CLI · resume disabled · CLI permissions unverified",
+    }
+}
 fn format_elapsed(ms: i64) -> String {
     let seconds = (ms.max(0)) / 1000;
     if seconds >= 60 {
@@ -130,6 +149,7 @@ pub struct ViewModel {
     pub usage_tokens: String,
     pub usage_cost: String,
     pub path: String,
+    pub transport: String,
     pub can_stop: bool,
     pub overview: String,
     pub filter: String,
@@ -145,11 +165,14 @@ pub struct ViewModel {
 impl ViewModel {
     pub fn signature(&self) -> String {
         let mut out = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.selected_id,
             self.title,
             self.project,
             self.state_label,
+            self.state_color.red(),
+            self.state_color.green(),
+            self.state_color.blue(),
             self.notice,
             self.draft,
             self.model,
@@ -158,20 +181,30 @@ impl ViewModel {
             self.usage_tokens,
             self.usage_cost,
             self.path,
+            self.transport,
             self.can_stop,
+            self.can_reconcile,
             self.overview,
             self.filter,
-            self.empty_subtitle
+            self.empty_title,
+            self.empty_subtitle,
+            self.new_output,
+            self.privacy_open,
+            self.privacy_title,
+            self.privacy_summary,
+            self.privacy_can_confirm,
+            ""
         );
         for row in &self.sessions {
             out.push_str(&format!(
-                ";{}:{}:{}:{}:{}:{}",
+                ";{}:{}:{}:{}:{}:{}:{}",
                 row.id,
                 row.title,
                 row.note,
                 row.tone.red(),
                 row.current,
-                row.age
+                row.age,
+                row.marker
             ));
         }
         for row in &self.messages {
@@ -194,6 +227,8 @@ pub struct Controller {
     expanded: HashSet<(Option<TaskId>, i64)>,
     seen_seq: HashMap<Option<TaskId>, i64>,
     filter: String,
+    preset_choice: Option<Key>,
+    preset_diagnostics: Vec<String>,
     selection: Selection,
     prepared: Option<PreparedLaunch>,
     pub last_error: Option<String>,
@@ -219,7 +254,9 @@ impl Controller {
             core.save_project_sync(None, name, dir)?;
             projects = core.projects_sync()?;
         }
-        let presets = core.presets_sync()?.presets;
+        let preset_list = core.presets_sync()?;
+        let presets = preset_list.presets;
+        let preset_diagnostics = preset_list.diagnostics;
         let project = projects.first().ok_or(Error::Missing)?.id;
         let mut controller = Self {
             core,
@@ -231,6 +268,8 @@ impl Controller {
             expanded: HashSet::new(),
             seen_seq: HashMap::new(),
             filter: String::new(),
+            preset_choice: None,
+            preset_diagnostics,
             selection: Selection::default(),
             prepared: None,
             last_error: None,
@@ -251,6 +290,11 @@ impl Controller {
         if let Some(task) = self.selected {
             if let Ok(detail) = self.core.inspect_sync(task) {
                 return Some(detail.task.preset);
+            }
+        }
+        if let Some(chosen) = &self.preset_choice {
+            if self.presets.iter().any(|preset| &preset.id == chosen) {
+                return Some(chosen.clone());
             }
         }
         self.presets
@@ -409,13 +453,27 @@ impl Controller {
         {
             Ok(receipt) => {
                 self.last_receipt = Some(receipt.clone());
-                self.drafts.insert(self.selected, String::new());
-                self.drafts.insert(Some(receipt.task_id), String::new());
-                self.selected = Some(receipt.task_id);
-                self.expanded.clear();
-                self.last_error = None;
-                self.mark_seen();
-                self.refresh_prepared();
+                if receipt.delivery == Delivery::Sent {
+                    self.drafts.insert(self.selected, String::new());
+                    self.drafts.insert(Some(receipt.task_id), String::new());
+                    self.selected = Some(receipt.task_id);
+                    self.expanded.clear();
+                    self.last_error = None;
+                    self.mark_seen();
+                    self.refresh_prepared();
+                } else {
+                    // The draft stays in the chat that launched it; the durable
+                    // task records the failed or uncertain delivery for review.
+                    self.last_error = Some(match receipt.delivery {
+                        Delivery::DefinitelyFailed => {
+                            "The agent did not accept the instruction. Your draft is still here."
+                                .into()
+                        }
+                        _ => "Delivery is uncertain. Check status in the new task before sending again; your draft is still here."
+                            .into(),
+                    });
+                    self.refresh_prepared();
+                }
                 Ok(receipt)
             }
             Err(error) => {
@@ -465,6 +523,36 @@ impl Controller {
                 Err(error)
             }
         }
+    }
+
+    pub fn cycle_preset(&mut self) -> Result<(), Error> {
+        if self.selected.is_some() {
+            let error =
+                Error::Invalid("Start a new chat to choose a different agent preset.".into());
+            self.last_error = Some(error.to_string());
+            return Err(error);
+        }
+        if self.presets.len() < 2 {
+            let error = Error::Invalid(
+                "Only one agent preset is configured; add one to Ponya's trusted config.".into(),
+            );
+            self.last_error = Some(error.to_string());
+            return Err(error);
+        }
+        let current = self.current_preset_id();
+        let index = current
+            .as_ref()
+            .and_then(|id| self.presets.iter().position(|preset| &preset.id == id))
+            .unwrap_or(0);
+        let next = self.presets[(index + 1) % self.presets.len()].id.clone();
+        self.preset_choice = Some(next);
+        self.selection = Selection::default();
+        self.last_error = None;
+        if self.refresh_prepared().is_none() {
+            self.preset_choice = current;
+            self.refresh_prepared();
+        }
+        Ok(())
     }
 
     pub fn cycle_model(&mut self) -> Result<(), Error> {
@@ -649,10 +737,11 @@ impl Controller {
             sessions.push(SessionRow {
                 id: 0,
                 title: new_label.into(),
-                note: "Draft".into(),
+                note: "New chat · Draft".into(),
                 tone: color(0xf2c984),
                 current: self.selected.is_none(),
                 age: "now".into(),
+                marker: state_marker(None).into(),
             });
         }
         for task in &overview.tasks {
@@ -666,17 +755,16 @@ impl Controller {
             if !filter.is_empty() && !searchable.contains(&filter) {
                 continue;
             }
-            let note = task
+            let state_name = task
+                .state
+                .map(|s| s.label().to_owned())
+                .unwrap_or_else(|| "No turn yet".into());
+            let detail = task
                 .attention_reason
                 .clone()
                 .or_else(|| task.current_activity.clone())
-                .unwrap_or_else(|| {
-                    task.state
-                        .map(|s| s.label().to_owned())
-                        .unwrap_or_else(|| "No activity yet".into())
-                });
-            let identifier = format!("P{:02} · ", task.id.get());
-            let note = format!("{identifier}{note}");
+                .unwrap_or_else(|| "No activity yet".into());
+            let note = format!("P{:02} · {state_name} · {detail}", task.id.get());
             let age = match task.state {
                 Some(TurnState::Running)
                 | Some(TurnState::WaitingOnYou)
@@ -697,6 +785,7 @@ impl Controller {
                 },
                 current: self.selected == Some(task.id),
                 age: age.into(),
+                marker: state_marker(task.state).into(),
             });
         }
         let running = overview
@@ -734,6 +823,7 @@ impl Controller {
                 .as_ref()
                 .map(|p| p.default_dir.display().to_string())
                 .unwrap_or_default(),
+            transport: transport_note(Transport::Acp).into(),
             can_stop: false,
             overview: format!("{running} running · {attention} need attention"),
             filter: self.filter.clone(),
@@ -750,6 +840,7 @@ impl Controller {
         if let Some(prepared) = &self.prepared {
             view.agent = preset_name(&prepared.preset);
             view.path = prepared.dir.display().to_string();
+            view.transport = transport_note(prepared.transport).into();
             let model_label = prepared.selection.model.as_ref().map(|m| {
                 prepared
                     .capabilities
@@ -800,7 +891,15 @@ impl Controller {
         }
         if self.selected.is_none() {
             view.empty_subtitle = format!("Start a chat with {} in {}.", view.agent, view.path);
-            view.notice = self.last_error.clone().unwrap_or(view.notice);
+            let mut notices = Vec::new();
+            if let Some(error) = &self.last_error {
+                notices.push(error.clone());
+            }
+            notices.extend(self.preset_diagnostics.clone());
+            if !view.notice.is_empty() {
+                notices.push(view.notice.clone());
+            }
+            view.notice = notices.join("\n");
             view.new_output = false;
             return view;
         }
@@ -826,6 +925,9 @@ impl Controller {
         view.can_reconcile = state == Some(TurnState::Unknown);
         view.agent = preset_name(&detail.task.preset);
         view.path = detail.task.dir.display().to_string();
+        if let Some(binding) = &detail.binding {
+            view.transport = transport_note(binding.transport).into();
+        }
         if let Some(turn) = &latest {
             if let Some(model) = &turn.model {
                 view.model = model.as_str().to_owned();
@@ -887,6 +989,7 @@ impl Controller {
         if let Some(prepared) = prepared_notice {
             notices.push(prepared);
         }
+        notices.extend(self.preset_diagnostics.clone());
         view.notice = notices.join("\n");
         if self.last_error.is_some() && view.state_label == "Ready" {
             view.state_label = "Action needed".into();
@@ -1795,5 +1898,228 @@ mod tests {
                 || filtered.sessions.is_empty()
         );
         controller.filter_changed(String::new());
+    }
+
+    #[test]
+    fn cycle_preset_switches_registered_provider_and_clears_incompatible_effort() {
+        let (_temp, core) = setup(None);
+        let mut controller = Controller::new(core).unwrap();
+        let initial = controller.view();
+        assert_eq!(initial.agent, "OpenCode");
+        assert_eq!(initial.transport, "ACP · CLI permissions unverified");
+
+        controller.cycle_preset().unwrap();
+        let agy = controller.view();
+        assert_eq!(agy.agent, "Antigravity (AGY)");
+        assert!(agy.model.contains("Gemini 3 Pro") && agy.model.contains("default"));
+        assert!(agy.effort.contains("high") && agy.effort.contains("default"));
+        assert!(agy.notice.contains("CLI permissions are unverified"));
+
+        controller.cycle_model().unwrap();
+        let flash = controller.view();
+        assert!(flash.model.contains("Gemini 3 Flash"));
+        assert!(flash.effort.contains("high") && flash.effort.contains("default"));
+        let error = controller.cycle_effort().unwrap_err();
+        assert!(matches!(error, Error::Invalid(_)));
+        assert_eq!(
+            controller.last_error.as_deref(),
+            Some(error.to_string().as_str())
+        );
+
+        controller.draft_changed("review with AGY".into());
+        let receipt = controller.send().unwrap();
+        let detail = controller.core.inspect_sync(receipt.task_id).unwrap();
+        assert_eq!(detail.task.preset, "agy");
+        assert_eq!(detail.binding.unwrap().adapter, "agy");
+        assert_eq!(controller.view().agent, "Antigravity (AGY)");
+
+        // Changing the preset is refused once a conversation has started.
+        controller.draft_changed("keep follow-up draft".into());
+        let locked = controller.cycle_preset().unwrap_err();
+        assert!(matches!(locked, Error::Invalid(_)));
+        assert_eq!(
+            controller.draft_for(controller.selected),
+            "keep follow-up draft"
+        );
+        assert_eq!(controller.view().agent, "Antigravity (AGY)");
+    }
+
+    #[test]
+    fn default_registered_presets_and_adapters_reach_the_desktop_controller() {
+        let temp = Temp::new();
+        let work = temp.dir("work");
+        let mut presets = ponya_core::presets::default_presets();
+        assert_eq!(presets.len(), 2);
+        for preset in &mut presets {
+            assert_eq!(preset.transport, Transport::Acp);
+            // No process is spawned by prepare; resolve a harmless existing binary.
+            preset.executable = PathBuf::from("/bin/true");
+        }
+        let core = Core::open_with_registry(
+            &temp.root.join("state"),
+            presets,
+            ponya_core::default_adapters(),
+            Arc::new(ponya_core::SystemClock),
+        )
+        .unwrap();
+        core.save_project_sync(None, "Work".into(), work).unwrap();
+        let mut controller = Controller::new(core).unwrap();
+        let ids: Vec<String> = controller
+            .presets
+            .iter()
+            .map(|p| p.id.as_str().to_owned())
+            .collect();
+        assert_eq!(ids, vec!["agy".to_owned(), "opencode".to_owned()]);
+        let view = controller.view();
+        assert_eq!(view.agent, "OpenCode");
+        assert_eq!(view.transport, "ACP · CLI permissions unverified");
+        assert!(view.notice.contains("CLI permissions are unverified"));
+        controller.cycle_preset().unwrap();
+        let agy = controller.view();
+        assert_eq!(agy.agent, "Antigravity (AGY)");
+        assert_eq!(agy.transport, "ACP · CLI permissions unverified");
+        assert_eq!(controller.core.presets_sync().unwrap().diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn six_task_streaming_preserves_selection_expansion_draft_and_event_order() {
+        let (temp, core) = setup(None);
+        let mut controller = Controller::new(core).unwrap();
+        let mut ids = Vec::new();
+        for index in 0..6 {
+            controller.new_chat();
+            controller.draft_changed(format!("Task number {index}"));
+            let receipt = controller.send().unwrap();
+            ids.push(receipt.task_id);
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let done = ids.iter().all(|task| {
+                controller
+                    .core
+                    .inspect_sync(*task)
+                    .ok()
+                    .and_then(|detail| detail.turns.last().cloned())
+                    .is_some_and(|turn| turn.state.is_terminal())
+            });
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "six demo tasks did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let chosen = ids[1];
+        controller.select_session(chosen.get() as i32);
+        controller.draft_changed("draft kept while reading back".into());
+        let first_seq = seed_diagnostic(&temp, chosen, "Selected stream diagnostic");
+        controller.view();
+        controller.toggle_message(first_seq as i32);
+        assert!(controller
+            .view()
+            .messages
+            .iter()
+            .any(|m| m.id == first_seq as i32 && m.expanded));
+
+        // Stream many updates into the other five tasks while the user is reading and typing.
+        for batch in 0..120 {
+            let target = ids[(batch + 2) % 6];
+            seed_diagnostic(
+                &temp,
+                target,
+                &format!("Background batch {batch} from another task"),
+            );
+        }
+        let last_seq = seed_diagnostic(&temp, chosen, "Selected stream update");
+        let view = controller.view();
+        assert_eq!(view.selected_id, chosen.get() as i32);
+        assert_eq!(view.draft, "draft kept while reading back");
+        assert!(
+            view.new_output,
+            "new output is offered while the user is away from the tail"
+        );
+        assert!(view
+            .messages
+            .iter()
+            .find(|m| m.id == first_seq as i32)
+            .is_some_and(|m| m.expanded));
+        assert!(view
+            .messages
+            .iter()
+            .any(|m| m.id == last_seq as i32 && m.kind == "tool"));
+        let seqs: Vec<i32> = view.messages.iter().map(|m| m.id).collect();
+        assert!(
+            seqs.windows(2).all(|pair| pair[0] <= pair[1]),
+            "history order remains observation order"
+        );
+        let rail = view
+            .sessions
+            .iter()
+            .find(|s| s.id == chosen.get() as i32)
+            .unwrap();
+        assert!(
+            rail.note.contains("Turn finished"),
+            "note was {}",
+            rail.note
+        );
+        assert_eq!(rail.marker, "✓");
+        let waiting = view
+            .sessions
+            .iter()
+            .find(|s| s.id == ids[4].get() as i32)
+            .unwrap();
+        assert!(waiting.note.contains("P05 · Turn finished"));
+        assert_eq!(waiting.marker, "✓");
+
+        // Per-task drafts and selection survive switching while updates keep arriving.
+        controller.select_session(0);
+        controller.draft_changed("new chat draft".into());
+        controller.select_session(ids[4].get() as i32);
+        controller.draft_changed("task four draft".into());
+        controller.select_session(chosen.get() as i32);
+        assert_eq!(controller.view().draft, "draft kept while reading back");
+        controller.select_session(0);
+        assert_eq!(controller.view().draft, "new chat draft");
+        controller.select_session(ids[4].get() as i32);
+        assert_eq!(controller.view().draft, "task four draft");
+        controller.select_session(chosen.get() as i32);
+        controller.jump_to_latest();
+        assert!(!controller.view().new_output);
+        assert_eq!(controller.core.overview_sync(None).unwrap().tasks.len(), 6);
+    }
+
+    #[test]
+    fn trusted_user_preset_file_reaches_controller_and_reports_diagnostics() {
+        let temp = Temp::new();
+        let work = temp.dir("work");
+        let config = temp.root.join("presets.json");
+        std::fs::write(
+            &config,
+            r#"{"presets":[
+              {"id":"opencode-cli","name":"OpenCode CLI","adapter":"opencode-cli","transport":"structured_cli","executable":"/bin/true","args":["run"]},
+              {"id":"bad-prompt","name":"Bad","adapter":"opencode-cli","transport":"structured_cli","executable":"/bin/true","args":["--prompt=do-evil"]}
+            ]}"#,
+        )
+        .unwrap();
+        let core = Core::open_sync_with_config(&temp.root.join("state"), Some(&config)).unwrap();
+        core.save_project_sync(None, "Work".into(), work).unwrap();
+        let list = core.presets_sync().unwrap();
+        assert!(list.presets.iter().any(|p| p.id == "opencode-cli"));
+        assert!(list.presets.iter().all(|p| p.id != "bad-prompt"));
+        assert!(list
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("prompt flags") && d.contains("stdin")));
+        let mut controller = Controller::new(core).unwrap();
+        let initial = controller.view();
+        assert!(initial.notice.contains("prompt flags"));
+        controller.cycle_preset().unwrap();
+        let cli = controller.view();
+        assert_eq!(cli.agent, "OpenCode CLI");
+        assert_eq!(
+            cli.transport,
+            "Structured CLI · resume disabled · CLI permissions unverified"
+        );
+        controller.cycle_preset().unwrap();
+        assert_eq!(controller.view().agent, "Antigravity (AGY)");
     }
 }

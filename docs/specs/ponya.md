@@ -1,6 +1,6 @@
 # Spec: Ponya
 
-Status: agreed (2027-01-01), amended 2027-01-01 after product review
+Status: agreed (2027-01-01), amended 2027-01-01 after product review; all 24 tickets built and fixture/native accepted 2027-01-01 (live provider, manual accessibility/performance and release gates remain open)
 
 Related: [Katana research](../research/max-blade-katana.md) · [Capability matrix](../research/agent-capabilities.md) · [Transport decision](../decisions/0001-agent-transports.md) · [UX brief](../ux/ponya-brief.md) · [Glossary](../GLOSSARY.md) · [Roadmap](../roadmap.md)
 
@@ -213,7 +213,7 @@ Use the accepted [ACP and structured CLI decision](../decisions/0001-agent-trans
 | AC-22, AC-30 | INV-7–8; malformed frames, split credentials, file modes, pruning and explicit clearing. |
 | AC-32 | Cursor recovery and native UX checks for streaming, copy, keyboard operation, focus and selection. |
 
-All 32 criteria have a design path. Independent review identified additional fixture cases: collision during late session assignment, a previous turn's result after restart, interrupted Stop, duplicate usage snapshots and removal of every summary copy during pruning. These are planned checks; live capability and native rendering gates remain open.
+All 32 criteria have a design path and ticket evidence. Independent review identified additional fixture cases: collision during late session assignment, a previous turn's result after restart, interrupted Stop, duplicate usage snapshots and removal of every summary copy during pruning. These are covered by ticket tests or recorded as residual risks in the [ticket-24 security review](../research/security-review-2027-01-01.md); live provider capability and manual native rendering/clipboard/accessibility gates remain open.
 
 ### Constraints
 

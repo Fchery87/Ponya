@@ -11,12 +11,41 @@ use controller::{Controller, ViewModel};
 use ponya_core::adapter::Adapter;
 use ponya_core::api::Error;
 use ponya_core::{Core, SystemClock};
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+
+fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, next: &[T]) {
+    let existing = model.row_count();
+    let mut prefix = 0;
+    while prefix < existing && prefix < next.len() {
+        if model.row_data(prefix).as_ref() == Some(&next[prefix]) {
+            prefix += 1;
+        } else {
+            break;
+        }
+    }
+    if prefix == existing {
+        for item in &next[prefix..] {
+            model.push(item.clone());
+        }
+    } else if prefix == next.len() {
+        while model.row_count() > next.len() {
+            model.remove(model.row_count() - 1);
+        }
+    } else if existing == next.len() {
+        for (index, item) in next.iter().enumerate().skip(prefix) {
+            if model.row_data(index).as_ref() != Some(item) {
+                model.set_row_data(index, item.clone());
+            }
+        }
+    } else {
+        model.set_vec(next.to_vec());
+    }
+}
 
 fn apply_view(
     ui: &AppWindow,
@@ -24,35 +53,60 @@ fn apply_view(
     sessions: &Rc<VecModel<SessionRow>>,
     messages: &Rc<VecModel<ChatRow>>,
 ) {
-    sessions.set_vec(view.sessions.clone());
-    messages.set_vec(view.messages.clone());
+    sync_rows(sessions, &view.sessions);
+    sync_rows(messages, &view.messages);
     let data = ui.global::<AppData>();
-    data.set_sessions(ModelRc::new(sessions.clone()));
-    data.set_messages(ModelRc::new(messages.clone()));
-    data.set_selected_id(view.selected_id);
-    data.set_title(view.title.clone().into());
-    data.set_project(view.project.clone().into());
-    data.set_state_label(view.state_label.clone().into());
-    data.set_state_color(view.state_color);
-    data.set_notice(view.notice.clone().into());
-    data.set_draft(view.draft.clone().into());
-    data.set_model(view.model.clone().into());
-    data.set_effort(view.effort.clone().into());
-    data.set_agent(view.agent.clone().into());
-    data.set_usage_tokens(view.usage_tokens.clone().into());
-    data.set_usage_cost(view.usage_cost.clone().into());
-    data.set_path(view.path.clone().into());
-    data.set_can_stop(view.can_stop);
-    data.set_new_output(view.new_output);
-    data.set_can_reconcile(view.can_reconcile);
-    data.set_privacy_open(view.privacy_open);
-    data.set_privacy_title(view.privacy_title.clone().into());
-    data.set_privacy_summary(view.privacy_summary.clone().into());
-    data.set_privacy_can_confirm(view.privacy_can_confirm);
-    data.set_overview(view.overview.clone().into());
-    data.set_filter(view.filter.clone().into());
-    data.set_empty_title(view.empty_title.clone().into());
-    data.set_empty_subtitle(view.empty_subtitle.clone().into());
+    macro_rules! set_text {
+        ($get:ident, $set:ident, $value:expr) => {{
+            let value: slint::SharedString = ($value).into();
+            if data.$get() != value {
+                data.$set(value);
+            }
+        }};
+    }
+    if data.get_selected_id() != view.selected_id {
+        data.set_selected_id(view.selected_id);
+    }
+    set_text!(get_title, set_title, &view.title);
+    set_text!(get_project, set_project, &view.project);
+    set_text!(get_state_label, set_state_label, &view.state_label);
+    if data.get_state_color() != view.state_color {
+        data.set_state_color(view.state_color);
+    }
+    set_text!(get_notice, set_notice, &view.notice);
+    set_text!(get_draft, set_draft, &view.draft);
+    set_text!(get_model, set_model, &view.model);
+    set_text!(get_effort, set_effort, &view.effort);
+    set_text!(get_agent, set_agent, &view.agent);
+    set_text!(get_usage_tokens, set_usage_tokens, &view.usage_tokens);
+    set_text!(get_usage_cost, set_usage_cost, &view.usage_cost);
+    set_text!(get_path, set_path, &view.path);
+    set_text!(get_transport, set_transport, &view.transport);
+    if data.get_can_stop() != view.can_stop {
+        data.set_can_stop(view.can_stop);
+    }
+    if data.get_new_output() != view.new_output {
+        data.set_new_output(view.new_output);
+    }
+    if data.get_can_reconcile() != view.can_reconcile {
+        data.set_can_reconcile(view.can_reconcile);
+    }
+    if data.get_privacy_open() != view.privacy_open {
+        data.set_privacy_open(view.privacy_open);
+    }
+    set_text!(get_privacy_title, set_privacy_title, &view.privacy_title);
+    set_text!(
+        get_privacy_summary,
+        set_privacy_summary,
+        &view.privacy_summary
+    );
+    if data.get_privacy_can_confirm() != view.privacy_can_confirm {
+        data.set_privacy_can_confirm(view.privacy_can_confirm);
+    }
+    set_text!(get_overview, set_overview, &view.overview);
+    set_text!(get_filter, set_filter, &view.filter);
+    set_text!(get_empty_title, set_empty_title, &view.empty_title);
+    set_text!(get_empty_subtitle, set_empty_subtitle, &view.empty_subtitle);
 }
 
 fn run_core(core: Core) -> Result<(), Error> {
@@ -61,6 +115,11 @@ fn run_core(core: Core) -> Result<(), Error> {
         .map_err(|_| Error::SetupFailed("could not create the native window".into()))?;
     let sessions = Rc::new(VecModel::<SessionRow>::from(Vec::new()));
     let messages = Rc::new(VecModel::<ChatRow>::from(Vec::new()));
+    {
+        let data = ui.global::<AppData>();
+        data.set_sessions(ModelRc::new(sessions.clone()));
+        data.set_messages(ModelRc::new(messages.clone()));
+    }
     let refresh = {
         let controller = controller.clone();
         let weak = ui.as_weak();
@@ -123,6 +182,7 @@ fn run_core(core: Core) -> Result<(), Error> {
         ui.global::<Logic>().on_send(move || {
             let _ = controller.borrow_mut().send();
             if let Some(ui) = weak.upgrade() {
+                ui.invoke_focus_composer();
                 let view = controller.borrow_mut().view();
                 apply_view(&ui, &view, &sessions, &messages);
             }
@@ -136,6 +196,7 @@ fn run_core(core: Core) -> Result<(), Error> {
         ui.global::<Logic>().on_stop(move || {
             let _ = controller.borrow_mut().stop();
             if let Some(ui) = weak.upgrade() {
+                ui.invoke_focus_composer();
                 let view = controller.borrow_mut().view();
                 apply_view(&ui, &view, &sessions, &messages);
             }
@@ -173,6 +234,19 @@ fn run_core(core: Core) -> Result<(), Error> {
         let messages = messages.clone();
         ui.global::<Logic>().on_effort_click(move || {
             let _ = controller.borrow_mut().cycle_effort();
+            if let Some(ui) = weak.upgrade() {
+                let view = controller.borrow_mut().view();
+                apply_view(&ui, &view, &sessions, &messages);
+            }
+        });
+    }
+    {
+        let controller = controller.clone();
+        let weak = ui.as_weak();
+        let sessions = sessions.clone();
+        let messages = messages.clone();
+        ui.global::<Logic>().on_agent_click(move || {
+            let _ = controller.borrow_mut().cycle_preset();
             if let Some(ui) = weak.upgrade() {
                 let view = controller.borrow_mut().view();
                 apply_view(&ui, &view, &sessions, &messages);

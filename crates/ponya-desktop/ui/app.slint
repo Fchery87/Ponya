@@ -7,6 +7,7 @@ export struct SessionRow {
     tone: color,
     current: bool,
     age: string,
+    marker: string,
 }
 export struct ChatRow {
     id: int,
@@ -35,6 +36,7 @@ export global AppData {
     in-out property <string> usage-tokens;
     in-out property <string> usage-cost;
     in-out property <string> path;
+    in-out property <string> transport;
     in-out property <bool> can-stop;
     in-out property <bool> can-reconcile;
     in-out property <bool> privacy-open;
@@ -59,6 +61,7 @@ export global Logic {
     callback model-click();
     callback effort-click();
     callback path-click();
+    callback agent-click();
     callback reconcile();
     callback open-privacy();
     callback confirm-privacy();
@@ -75,8 +78,25 @@ component ActionButton inherits Rectangle {
     height: 34px;
     min-width: 38px;
     border-radius: 8px;
+    border-width: focus-scope.has-focus ? 2px : 0px;
+    border-color: #f2c984;
     background: root.primary ? #edbf78 : #ffffff0b;
     opacity: root.available ? 1 : 0.42;
+    accessible-role: button;
+    accessible-enabled: root.available;
+    accessible-label: root.label;
+    accessible-action-default => { if (root.available) { root.clicked(); } }
+    forward-focus: focus-scope;
+    focus-scope := FocusScope {
+        focus-on-click: root.available;
+        key-pressed(event) => {
+            if (root.available && !event.repeat && (event.text == Key.Space || event.text == Key.Return)) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
     Text {
         text: root.label;
         color: root.primary ? #251c12 : #d5d9e3;
@@ -87,7 +107,7 @@ component ActionButton inherits Rectangle {
     }
     TouchArea {
         enabled: root.available;
-        clicked => { root.clicked(); }
+        clicked => { focus-scope.focus(); root.clicked(); }
     }
 }
 
@@ -97,19 +117,34 @@ component SessionItem inherits Rectangle {
     height: 62px;
     border-radius: 9px;
     background: root.item.current ? #f6c7841a : transparent;
-    border-width: 1px;
-    border-color: root.item.current ? #f6c78438 : transparent;
+    border-width: focus-scope.has-focus ? 2px : 1px;
+    border-color: focus-scope.has-focus ? #f2c984 : (root.item.current ? #f6c78438 : transparent);
+    accessible-role: button;
+    accessible-label: root.item.title + ", " + root.item.note + ", " + root.item.age;
+    accessible-action-default => { root.chosen(); }
+    forward-focus: focus-scope;
+    focus-scope := FocusScope {
+        key-pressed(event) => {
+            if (!event.repeat && (event.text == Key.Space || event.text == Key.Return)) {
+                root.chosen();
+                return accept;
+            }
+            return reject;
+        }
+    }
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 11px;
         padding-top: 10px;
         padding-bottom: 9px;
         spacing: 9px;
-        Rectangle {
-            width: 7px;
-            height: 7px;
-            border-radius: 4px;
-            background: root.item.tone;
+        Text {
+            text: root.item.marker;
+            width: 13px;
+            color: root.item.tone;
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
         VerticalLayout {
             horizontal-stretch: 1;
@@ -134,7 +169,7 @@ component SessionItem inherits Rectangle {
             font-size: 11px;
         }
     }
-    TouchArea { clicked => { root.chosen(); } }
+    TouchArea { clicked => { focus-scope.focus(); root.chosen(); } }
 }
 
 component Sidebar inherits Rectangle {
@@ -205,6 +240,7 @@ component Sidebar inherits Rectangle {
                     text <=> AppData.filter;
                     font-size: 13px;
                     color: #f0f0f2;
+                    accessible-label: "Search chats";
                     edited => { Logic.filter-changed(self.text); }
                 }
             }
@@ -247,7 +283,24 @@ component HeaderButton inherits Rectangle {
     height: 32px;
     min-width: 32px;
     border-radius: 7px;
+    border-width: focus-scope.has-focus ? 2px : 0px;
+    border-color: #f2c984;
     background: transparent;
+    accessible-role: button;
+    accessible-enabled: root.shown;
+    accessible-label: root.label;
+    accessible-action-default => { if (root.shown) { root.clicked(); } }
+    forward-focus: focus-scope;
+    focus-scope := FocusScope {
+        enabled: root.shown;
+        key-pressed(event) => {
+            if (!event.repeat && (event.text == Key.Space || event.text == Key.Return)) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
     Text {
         text: root.label;
         color: #a1aabc;
@@ -255,10 +308,11 @@ component HeaderButton inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    TouchArea { clicked => { root.clicked(); } }
+    TouchArea { enabled: root.shown; clicked => { focus-scope.focus(); root.clicked(); } }
 }
 
 export component AppWindow inherits Window {
+    forward-focus: composer;
     in-out property <length> window-width: 1280px;
     in-out property <length> window-height: 840px;
     in-out property <bool> compact: root.width < 780px;
@@ -270,6 +324,18 @@ export component AppWindow inherits Window {
     preferred-height: 840px;
     background: #0e1118;
     init => { Palette.color-scheme = ColorScheme.dark; }
+    public function focus-composer() { composer.focus(); }
+    FocusScope {
+        focus-on-tab-navigation: false;
+        focus-on-click: false;
+        KeyBinding {
+            keys: @keys(Control + L);
+            activated => { composer.focus(); }
+        }
+        KeyBinding {
+            keys: @keys(Escape);
+            activated => { if (AppData.privacy-open) { Logic.cancel-privacy(); } }
+        }
     HorizontalLayout {
         width: 100%;
         height: 100%;
@@ -287,7 +353,10 @@ export component AppWindow inherits Window {
                     spacing: 10px;
                     if root.compact : HeaderButton {
                         label: "☰";
-                        clicked => { Logic.toggle-sidebar(); }
+                        clicked => {
+                            AppData.sidebar-visible = !AppData.sidebar-visible;
+                            Logic.toggle-sidebar();
+                        }
                     }
                     Text { text: AppData.project; color: #a1aabc; font-size: 13px; vertical-alignment: center; }
                     Text { text: "/"; color: #515b70; font-size: 13px; vertical-alignment: center; }
@@ -304,7 +373,10 @@ export component AppWindow inherits Window {
                     HeaderButton {
                         label: "◫";
                         shown: !root.compact;
-                        clicked => { Logic.toggle-sidebar(); }
+                        clicked => {
+                            AppData.sidebar-visible = !AppData.sidebar-visible;
+                            Logic.toggle-sidebar();
+                        }
                     }
                 }
                 Rectangle { height: 1px; background: #ffffff16; }
@@ -319,9 +391,20 @@ export component AppWindow inherits Window {
                         Text { text: AppData.empty-title; color: #fff3dc; font-size: 30px; horizontal-alignment: center; }
                         Text { text: AppData.empty-subtitle; color: #a1aabc; font-size: 14px; horizontal-alignment: center; wrap: word-wrap; }
                     }
-                    ListView {
+                    transcript := ListView {
                         width: 100%;
                         height: 100%;
+                        accessible-role: list;
+                        changed content-y => {
+                            if (AppData.new-output && (transcript.content-height <= transcript.height + 1px || transcript.content-y <= transcript.height - transcript.content-height + 4px)) {
+                                Logic.jump-latest();
+                            }
+                        }
+                        changed content-height => {
+                            if (AppData.new-output && transcript.content-height <= transcript.height + 1px) {
+                                Logic.jump-latest();
+                            }
+                        }
                         for m in AppData.messages : VerticalLayout {
                             padding-left: max(20px, root.width * 0.09);
                             padding-right: max(20px, root.width * 0.09);
@@ -370,7 +453,22 @@ export component AppWindow inherits Window {
                                 Rectangle {
                                     height: 32px;
                                     border-radius: 6px;
+                                    border-width: row-focus.has-focus ? 2px : 0px;
+                                    border-color: #f2c984;
                                     background: #ffffff05;
+                                    accessible-role: button;
+                                    accessible-label: (m.expanded ? "Collapse " : "Expand ") + m.title + " " + m.meta;
+                                    accessible-action-default => { Logic.toggle-message(m.id); }
+                                    forward-focus: row-focus;
+                                    row-focus := FocusScope {
+                                        key-pressed(event) => {
+                                            if (!event.repeat && (event.text == Key.Space || event.text == Key.Return)) {
+                                                Logic.toggle-message(m.id);
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
                                     HorizontalLayout {
                                         padding-left: 6px;
                                         spacing: 7px;
@@ -378,7 +476,7 @@ export component AppWindow inherits Window {
                                         Text { text: m.title; color: #a1aabc; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
                                         Text { text: m.meta; color: #8b96aa; font-size: 12px; vertical-alignment: center; }
                                     }
-                                    TouchArea { clicked => { Logic.toggle-message(m.id); } }
+                                    TouchArea { clicked => { row-focus.focus(); Logic.toggle-message(m.id); } }
                                 }
                                 if m.expanded : Rectangle {
                                     background: #121722;
@@ -395,6 +493,7 @@ export component AppWindow inherits Window {
                                         TextEdit {
                                             text: m.code;
                                             read-only: true;
+                                            accessible-label: "Code for " + m.title;
                                             width: 100%;
                                             height: 108px;
                                             font-family: "monospace";
@@ -416,18 +515,14 @@ export component AppWindow inherits Window {
                     spacing: 7px;
                     if AppData.new-output : HorizontalLayout {
                         alignment: end;
-                        Rectangle {
-                            height: 28px;
-                            border-radius: 8px;
-                            background: #242d40;
-                            border-width: 1px;
-                            border-color: #ffffff26;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                Text { text: "↓ New output"; color: #f2c984; font-size: 12px; vertical-alignment: center; }
+                        ActionButton {
+                            label: "↓ New output";
+                            clicked => {
+                                if AppData.messages.length > 0 {
+                                    transcript.ensure-row-visible(AppData.messages.length - 1, ScrollBehavior.instant);
+                                }
+                                Logic.jump-latest();
                             }
-                            TouchArea { clicked => { Logic.jump-latest(); } }
                         }
                     }
                     if AppData.notice != "" : Rectangle {
@@ -460,18 +555,30 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             padding: 10px;
                             spacing: 5px;
-                            TextEdit {
+                            composer := TextEdit {
                                 text <=> AppData.draft;
                                 width: 100%;
                                 height: 61px;
                                 wrap: word-wrap;
                                 font-size: 15px;
                                 placeholder-text: "Message " + AppData.agent + "…";
+                                accessible-label: "Message " + AppData.agent;
+                                key-pressed(event) => {
+                                    if (!event.repeat && event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control) {
+                                        Logic.send();
+                                        return accept;
+                                    }
+                                    if (!event.repeat && event.text == Key.Return && event.modifiers.control) {
+                                        Logic.send();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
                                 edited(text) => { Logic.draft-changed(text); }
                             }
                             HorizontalLayout {
                                 spacing: 6px;
-                                ActionButton { label: AppData.agent; clicked => { } }
+                                ActionButton { label: AppData.agent; clicked => { Logic.agent-click(); } }
                                 ActionButton { label: AppData.model; clicked => { Logic.model-click(); } }
                                 ActionButton { label: AppData.effort; clicked => { Logic.effort-click(); } }
                                 Rectangle { horizontal-stretch: 1; }
@@ -490,7 +597,7 @@ export component AppWindow inherits Window {
                         spacing: 10px;
                         Text { text: AppData.path; color: #a1aabc; font-size: 12px; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
-                        Text { text: "ACP · CLI permissions unverified"; color: #a1aabc; font-size: 12px; vertical-alignment: center; }
+                        Text { text: AppData.transport; color: #a1aabc; font-size: 12px; vertical-alignment: center; }
                     }
                 }
             }
@@ -529,5 +636,6 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
     }
 }

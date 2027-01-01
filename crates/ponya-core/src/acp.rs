@@ -88,6 +88,17 @@ fn write_json(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> std::io::Result<
     guard.flush()
 }
 
+fn stop_child(child: &Arc<Mutex<Option<Child>>>) {
+    if let Ok(mut slot) = child.lock() {
+        if let Some(mut process) = slot.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+}
+
+const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn rpc_id_matches(id: &Value, expected: i64) -> bool {
     id.as_i64() == Some(expected)
         || id.as_str().and_then(|s| s.parse::<i64>().ok()) == Some(expected)
@@ -265,8 +276,12 @@ fn parse_models(result: &Value) -> (Vec<ModelOption>, Option<Key>, Option<Key>) 
     (models, selected_model, selected_effort)
 }
 
-fn bind_binding(task_id: TaskId, preset: &Preset, session: &str) -> Binding {
-    Binding {
+fn bind_binding(task_id: TaskId, preset: &Preset, session: &str) -> Result<Binding, Error> {
+    let session_id = OpaqueId::new(session)
+        .map_err(|_| Error::SetupFailed("the ACP agent returned an invalid session id".into()))?;
+    let session_key = OpaqueId::new(format!("{}:{}", preset.adapter, session))
+        .map_err(|_| Error::SetupFailed("the ACP agent returned an invalid session id".into()))?;
+    Ok(Binding {
         task_id,
         adapter: preset.adapter.clone(),
         transport: Transport::Acp,
@@ -274,12 +289,9 @@ fn bind_binding(task_id: TaskId, preset: &Preset, session: &str) -> Binding {
         args: preset.args.clone(),
         version: "acp-1".into(),
         account: None,
-        session_id: Some(OpaqueId::new(session).expect("provider session id is non-empty")),
-        session_key: Some(
-            OpaqueId::new(format!("{}:{}", preset.adapter, session))
-                .expect("prefixed session id is valid"),
-        ),
-    }
+        session_id: Some(session_id),
+        session_key: Some(session_key),
+    })
 }
 
 struct ReceiverIter(mpsc::Receiver<Observation>);
@@ -414,6 +426,24 @@ impl Adapter for AcpAdapter {
             .take()
             .ok_or_else(|| Error::SetupFailed("ACP stdout unavailable".into()))?;
         let stderr = child.stderr.take();
+        let child = Arc::new(Mutex::new(Some(child)));
+        let setup_done = Arc::new(AtomicBool::new(false));
+        {
+            let child = child.clone();
+            let setup_done = setup_done.clone();
+            std::thread::spawn(move || {
+                let steps = SETUP_TIMEOUT.as_millis() / 50;
+                for _ in 0..steps {
+                    if setup_done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if !setup_done.load(Ordering::SeqCst) {
+                    stop_child(&child);
+                }
+            });
+        }
         let (tx, rx) = mpsc::channel();
         if let Some(stderr) = stderr {
             let diagnostics = tx.clone();
@@ -449,8 +479,8 @@ impl Adapter for AcpAdapter {
             json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
         );
         if let Err(error) = init {
-            let _ = child.kill();
-            let _ = child.wait();
+            setup_done.store(true, Ordering::SeqCst);
+            stop_child(&child);
             return Err(error);
         }
         let session_result = if let Some(binding) = &resume {
@@ -478,8 +508,8 @@ impl Adapter for AcpAdapter {
         let session_result = match session_result {
             Ok(value) => value,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                setup_done.store(true, Ordering::SeqCst);
+                stop_child(&child);
                 return if resume.is_some() {
                     Err(Error::ResumeUnavailable(format!(
                         "the exact session could not be resumed: {error}"
@@ -492,19 +522,19 @@ impl Adapter for AcpAdapter {
         let Some(session_id) = session_result
             .get("sessionId")
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
+            .filter(|id| OpaqueId::new((*id).to_owned()).is_ok())
             .map(str::to_owned)
         else {
-            let _ = child.kill();
-            let _ = child.wait();
+            setup_done.store(true, Ordering::SeqCst);
+            stop_child(&child);
             return Err(Error::SetupFailed(
-                "the ACP agent did not return a session id".into(),
+                "the ACP agent did not return a valid session id".into(),
             ));
         };
         if let Some(binding) = &resume {
             if binding.session_id.as_ref().map(OpaqueId::as_str) != Some(session_id.as_str()) {
-                let _ = child.kill();
-                let _ = child.wait();
+                setup_done.store(true, Ordering::SeqCst);
+                stop_child(&child);
                 return Err(Error::ResumeUnavailable(
                     "the resumed session did not match the recorded id".into(),
                 ));
@@ -512,7 +542,17 @@ impl Adapter for AcpAdapter {
         }
         let (models, selected_model, selected_effort) = parse_models(&session_result);
         let task_id = resume.as_ref().map(|b| b.task_id).unwrap_or(TaskId(1));
-        let mut binding = resume.unwrap_or_else(|| bind_binding(task_id, &preset, &session_id));
+        let mut binding = match resume {
+            Some(binding) => binding,
+            None => match bind_binding(task_id, &preset, &session_id) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    setup_done.store(true, Ordering::SeqCst);
+                    stop_child(&child);
+                    return Err(error);
+                }
+            },
+        };
         binding.task_id = task_id;
         let session_key = binding
             .session_key
@@ -524,7 +564,7 @@ impl Adapter for AcpAdapter {
         let pending_prompt = Arc::new(Mutex::new(None::<(i64, TurnId)>));
         let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
         let terminal_sent = Arc::new(AtomicBool::new(false));
-        let child = Arc::new(Mutex::new(Some(child)));
+        setup_done.store(true, Ordering::SeqCst);
         {
             let tx = tx.clone();
             let session_id = session_id.clone();
@@ -563,11 +603,8 @@ impl Adapter for AcpAdapter {
                         }
                         Ok(Some(Frame::Line(bytes))) => {
                             let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-                                let preview =
-                                    String::from_utf8_lossy(&bytes[..bytes.len().min(256)])
-                                        .into_owned();
                                 let _ = tx.send(Observation::Malformed {
-                                    text: format!("invalid ACP JSON: {preview}"),
+                                    text: format!("invalid ACP JSON frame ({} bytes)", bytes.len()),
                                 });
                                 continue;
                             };
@@ -665,9 +702,11 @@ impl Adapter for AcpAdapter {
                                         }
                                         "usage_update" => {
                                             usage_seq += 1;
-                                            let context_id =
+                                            let Ok(context_id) =
                                                 OpaqueId::new(format!("context-{session_id}"))
-                                                    .unwrap();
+                                            else {
+                                                continue;
+                                            };
                                             if let Some(used) = update
                                                 .get("used")
                                                 .and_then(Value::as_u64)
@@ -858,11 +897,15 @@ impl Adapter for AcpAdapter {
     fn cancel(&self, handle: &Arc<dyn AgentHandle>, turn: &Turn) -> ControlResult {
         handle.cancel(turn.id)
     }
-    fn check(&self, preset: &Preset, binding: &Binding, _turn: &Turn) -> CheckResult {
-        // A read-only identity probe: launch, initialize, try the exact session
-        // resume, then terminate. No prompt or permission answer is ever sent.
-        let Ok(mut child) = Command::new(&preset.executable)
-            .args(&preset.args)
+    fn check(&self, _preset: &Preset, binding: &Binding, dir: &Path, _turn: &Turn) -> CheckResult {
+        // A read-only identity probe: launch the resolved binary, initialize,
+        // try the exact session resume in the original workspace, then
+        // terminate. No prompt or permission answer is ever sent. Without an
+        // ACP query for in-flight turn state, a successful resume cannot prove
+        // whether the stored turn is live or ended, so the result stays
+        // inconclusive and the turn remains `unknown`.
+        let Ok(mut child) = Command::new(&binding.executable)
+            .args(&binding.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -880,6 +923,24 @@ impl Adapter for AcpAdapter {
             let _ = child.wait();
             return CheckResult::Inconclusive;
         };
+        let child = Arc::new(Mutex::new(Some(child)));
+        let done = Arc::new(AtomicBool::new(false));
+        {
+            let child = child.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let steps = SETUP_TIMEOUT.as_millis() / 50;
+                for _ in 0..steps {
+                    if done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if !done.load(Ordering::SeqCst) {
+                    stop_child(&child);
+                }
+            });
+        }
         let stdin = Arc::new(Mutex::new(stdin));
         let mut reader = BufReader::new(stdout);
         let mut result = CheckResult::Inconclusive;
@@ -893,12 +954,20 @@ impl Adapter for AcpAdapter {
                 json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
             ),
         ) {
-            if request(&stdin, &mut reader, 2, "session/resume", json!({"sessionId":session,"cwd":preset.executable.parent().unwrap_or(Path::new("/")).to_string_lossy(),"mcpServers":[]})).is_ok() {
+            if request(
+                &stdin,
+                &mut reader,
+                2,
+                "session/resume",
+                json!({"sessionId": session, "cwd": dir.to_string_lossy(), "mcpServers": []}),
+            )
+            .is_ok()
+            {
                 result = CheckResult::Inconclusive;
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        done.store(true, Ordering::SeqCst);
+        stop_child(&child);
         result
     }
 }

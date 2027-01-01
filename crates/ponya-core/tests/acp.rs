@@ -50,7 +50,7 @@ for line in sys.stdin:
                 send({"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":session_id,"toolCall":{"toolCallId":"tool-1","title":"Run refund tests"},"options":[{"optionId":"allow","name":"Allow"},{"optionId":"deny","name":"Deny"}]}})
             else:
                 if "malformed" in text:
-                    print("{broken json line", flush=True)
+                    print("{broken json line session-secret-ABCDEF", flush=True)
                     print("x" * (1024 * 1024 + 64), flush=True)
                 send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session_id,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working on it... "}}}})
                 send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session_id,"update":{"sessionUpdate":"tool_call","toolCallId":"tool-1","title":"Read context","status":"in_progress"}}})
@@ -350,6 +350,15 @@ fn acp_malformed_and_oversized_frames_are_bounded_diagnostics() {
     assert!(diagnostics
         .iter()
         .any(|e| e.text.contains("invalid ACP JSON") || e.text.contains("exceeded")));
+    assert!(
+        events
+            .iter()
+            .all(|e| !e.text.contains("session-secret-ABCDEF")
+                && !e.text.contains("broken json line"))
+    );
+    assert!(events
+        .iter()
+        .any(|e| e.text.contains("invalid ACP JSON frame")));
 }
 
 #[test]
@@ -491,15 +500,27 @@ fn acp_check_is_read_only_and_never_prompts() {
     let preset = preset(&temp, false);
     let binding = core.inspect_sync(receipt.task_id).unwrap().binding.unwrap();
     let turn = core.inspect_sync(receipt.task_id).unwrap().turns[0].clone();
-    let result = AcpAdapter::opencode().check(&preset, &binding, &turn);
+    let result = AcpAdapter::opencode().check(&preset, &binding, &temp.work, &turn);
     assert!(matches!(
         result,
         ponya_core::adapter::CheckResult::Inconclusive
     ));
     let wire = wire_log(&temp);
-    assert!(wire
+    let resume = wire
         .iter()
-        .any(|entry| entry.pointer("/value/method") == Some(&serde_json::json!("session/resume"))));
+        .find(|entry| entry.pointer("/value/method") == Some(&serde_json::json!("session/resume")))
+        .expect("check attempts the exact session resume");
+    assert_eq!(
+        resume
+            .pointer("/value/params/cwd")
+            .and_then(serde_json::Value::as_str),
+        Some(
+            std::fs::canonicalize(&temp.work)
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
     assert!(!wire
         .iter()
         .any(|entry| entry.pointer("/value/method") == Some(&serde_json::json!("session/prompt"))));

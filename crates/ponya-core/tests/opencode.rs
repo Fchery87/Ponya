@@ -239,7 +239,7 @@ fn opencode_peer_selects_grouped_model_effort_and_records_scoped_cost() {
 #[test]
 fn opencode_and_agy_are_registered_by_default_without_diagnostics() {
     let temp = Temp::new();
-    let core = Core::open_sync(&temp.root.join("state")).unwrap();
+    let core = Core::open_sync_with_config(&temp.root.join("state"), None).unwrap();
     let presets = core.presets_sync().unwrap();
     assert!(presets.presets.iter().any(|p| p.id == "opencode"));
     assert!(presets.presets.iter().any(|p| p.id == "agy"));
