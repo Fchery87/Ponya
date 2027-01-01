@@ -975,3 +975,356 @@ fn stop_deadline_and_contact_loss_become_unknown_not_killed() {
     assert!(lost.partial);
     assert!(lost.outcome.is_empty());
 }
+
+fn usage(
+    scope: UsageScope,
+    scope_id: &str,
+    metric: Metric,
+    unit: &str,
+    basis: Basis,
+    amount: &str,
+    observed_seq: i64,
+) -> Observation {
+    Observation::Usage(ponya_core::adapter::UsageSample {
+        scope,
+        scope_id: OpaqueId::new(scope_id).unwrap(),
+        metric,
+        unit: Key::parse(unit).unwrap(),
+        basis,
+        source: Key::parse("acp").unwrap(),
+        amount: Decimal::parse(amount).unwrap(),
+        observed_seq,
+        partial: false,
+    })
+}
+fn wait_metric(core: &Core, task: TaskId, condition: impl Fn(&TaskMetrics) -> bool) -> TaskDetail {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let detail = core.inspect_sync(task).unwrap();
+        if condition(&detail.metrics) {
+            return detail;
+        }
+        if Instant::now() > deadline {
+            panic!("timed out waiting for metrics: {:?}", detail.metrics);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn usage_snapshots_replace_duplicate_stale_and_overlap_without_double_counting() {
+    let (_temp, core, adapter, project, _clock) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "Measure work", 300);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    wait_events(&core, receipt.task_id, 1);
+    let turn_scope = receipt.turn_id.get().to_string();
+    tx.send(usage(
+        UsageScope::Turn,
+        &turn_scope,
+        Metric::Tokens,
+        "tokens",
+        Basis::Reported,
+        "2400",
+        1,
+    ))
+    .unwrap();
+    tx.send(usage(
+        UsageScope::Turn,
+        &turn_scope,
+        Metric::Tokens,
+        "tokens",
+        Basis::Reported,
+        "2500",
+        2,
+    ))
+    .unwrap();
+    tx.send(usage(
+        UsageScope::Turn,
+        &turn_scope,
+        Metric::Tokens,
+        "tokens",
+        Basis::Reported,
+        "99999",
+        1,
+    ))
+    .unwrap();
+    tx.send(usage(
+        UsageScope::Turn,
+        &turn_scope,
+        Metric::Cost,
+        "USD",
+        Basis::Reported,
+        "0.04",
+        2,
+    ))
+    .unwrap();
+    tx.send(usage(
+        UsageScope::Turn,
+        &turn_scope,
+        Metric::Cost,
+        "USD",
+        Basis::Estimated,
+        "0.01",
+        3,
+    ))
+    .unwrap();
+    tx.send(usage(
+        UsageScope::SessionWithChildren,
+        "fake:session-1",
+        Metric::Tokens,
+        "tokens",
+        Basis::Reported,
+        "99999",
+        5,
+    ))
+    .unwrap();
+    tx.send(usage(
+        UsageScope::Context,
+        "context-1",
+        Metric::Used,
+        "tokens",
+        Basis::Reported,
+        "1200",
+        1,
+    ))
+    .unwrap();
+    tx.send(usage(
+        UsageScope::Quota,
+        "quota-1",
+        Metric::Capacity,
+        "tokens",
+        Basis::Reported,
+        "100000",
+        1,
+    ))
+    .unwrap();
+    tx.send(usage(
+        UsageScope::Turn,
+        "not-this-turn",
+        Metric::Tokens,
+        "tokens",
+        Basis::Reported,
+        "77777",
+        9,
+    ))
+    .unwrap();
+    let detail = wait_metric(&core, receipt.task_id, |m| {
+        m.tokens == Some(2500) && m.cost.is_some() && m.estimated_cost.is_some()
+    });
+    let metrics = &detail.metrics;
+    assert_eq!(
+        metrics.tokens,
+        Some(2500),
+        "the latest snapshot replaces earlier and overlapping session rows are not summed"
+    );
+    assert!(!metrics.tokens_partial);
+    assert_eq!(metrics.cost.as_ref().map(Decimal::as_str), Some("0.04"));
+    assert_eq!(
+        metrics.estimated_cost.as_ref().map(Decimal::as_str),
+        Some("0.01")
+    );
+    assert_eq!(metrics.currency.as_deref(), Some("USD"));
+    assert_eq!(metrics.cost_basis, Some(Basis::Reported));
+    assert_eq!(detail.usage.len(), 6, "turn tokens, turn cost (two bases), session, context, quota; stale/invalid rows were ignored");
+    assert!(detail
+        .usage
+        .iter()
+        .any(|row| row.scope == UsageScope::SessionWithChildren && row.amount.as_str() == "99999"));
+    assert!(!detail
+        .usage
+        .iter()
+        .any(|row| row.amount.as_str() == "77777"));
+}
+
+#[test]
+fn missing_usage_is_unavailable_while_reported_zero_is_an_actual_zero() {
+    let (_temp, core, adapter, project, _clock) = setup();
+    let tx_missing = adapter.add_stream();
+    let missing = send(&core, project, "No usage reported", 301);
+    tx_missing.send(Observation::ReplayBoundary).unwrap();
+    wait_events(&core, missing.task_id, 1);
+    let detail = core.inspect_sync(missing.task_id).unwrap();
+    assert_eq!(detail.metrics.tokens, None);
+    assert_eq!(detail.metrics.cost, None);
+    assert!(!detail.metrics.usage_complete);
+    assert_eq!(
+        detail.turns[0].state,
+        TurnState::Running,
+        "elapsed time is still shown while usage is unavailable"
+    );
+
+    let tx_zero = adapter.add_stream();
+    let zero = send(&core, project, "Reported zero", 302);
+    tx_zero.send(Observation::ReplayBoundary).unwrap();
+    wait_events(&core, zero.task_id, 1);
+    let turn_scope = zero.turn_id.get().to_string();
+    tx_zero
+        .send(usage(
+            UsageScope::Turn,
+            &turn_scope,
+            Metric::Tokens,
+            "tokens",
+            Basis::Reported,
+            "0",
+            1,
+        ))
+        .unwrap();
+    tx_zero
+        .send(usage(
+            UsageScope::Turn,
+            &turn_scope,
+            Metric::Cost,
+            "USD",
+            Basis::Reported,
+            "0.00",
+            1,
+        ))
+        .unwrap();
+    let zero_detail = wait_metric(&core, zero.task_id, |m| {
+        m.tokens.is_some() && m.cost.is_some()
+    });
+    assert_eq!(zero_detail.metrics.tokens, Some(0));
+    assert_eq!(
+        zero_detail.metrics.cost.as_ref().map(Decimal::as_str),
+        Some("0")
+    );
+    assert_eq!(zero_detail.metrics.currency.as_deref(), Some("USD"));
+    assert!(!zero_detail.metrics.tokens_partial);
+    assert!(!zero_detail.metrics.cost_partial);
+}
+
+fn seed_second_turn(state: &Path, task: TaskId) -> TurnId {
+    let conn = Connection::open(state.join("history.sqlite")).unwrap();
+    conn.execute(
+        "INSERT INTO turns (task_id, number, submission, state, started_at, last_live_at, ended_at, elapsed_ms, partial, evidence_json, delivery) VALUES (?1, 2, ?2, 'completed', 100, 300, 300, 200, 0, '[]', 'sent')",
+        rusqlite::params![task.get(), Uuid::from_u128(999).to_string()],
+    ).unwrap();
+    TurnId::new(conn.last_insert_rowid()).unwrap()
+}
+
+#[test]
+fn per_turn_metrics_sum_across_turns_mark_partial_coverage_and_reject_mixed_currencies() {
+    let (temp, core, adapter, project, _clock) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "Two turns", 303);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    wait_events(&core, receipt.task_id, 1);
+    let turn1_scope = receipt.turn_id.get().to_string();
+    tx.send(usage(
+        UsageScope::Turn,
+        &turn1_scope,
+        Metric::Tokens,
+        "tokens",
+        Basis::Reported,
+        "120",
+        1,
+    ))
+    .unwrap();
+    tx.send(usage(
+        UsageScope::Turn,
+        &turn1_scope,
+        Metric::Cost,
+        "USD",
+        Basis::Reported,
+        "0.10",
+        1,
+    ))
+    .unwrap();
+    wait_metric(&core, receipt.task_id, |m| {
+        m.tokens == Some(120) && m.cost.is_some()
+    });
+    let turn2 = seed_second_turn(&temp.state, receipt.task_id);
+    let conn = Connection::open(temp.state.join("history.sqlite")).unwrap();
+    conn.execute("INSERT INTO usage (task_id, scope, scope_id, metric, unit, basis, source, amount, observed_seq, partial) VALUES (?1, 'turn', ?2, 'tokens', 'tokens', 'reported', 'acp', '240', 1, 0)", rusqlite::params![receipt.task_id.get(), turn2.get().to_string()]).unwrap();
+    conn.execute("INSERT INTO usage (task_id, scope, scope_id, metric, unit, basis, source, amount, observed_seq, partial) VALUES (?1, 'turn', ?2, 'cost', 'EUR', 'reported', 'acp', '0.20', 1, 0)", rusqlite::params![receipt.task_id.get(), turn2.get().to_string()]).unwrap();
+    let detail = core.inspect_sync(receipt.task_id).unwrap();
+    assert_eq!(detail.turns.len(), 2);
+    assert_eq!(detail.metrics.tokens, Some(360));
+    assert!(
+        !detail.metrics.tokens_partial,
+        "both turns have a token total"
+    );
+    assert_eq!(
+        detail.metrics.cost, None,
+        "mixed USD and EUR amounts are never added"
+    );
+    assert!(detail.metrics.cost_partial);
+    assert_eq!(detail.metrics.currency, None);
+    conn.execute(
+        "DELETE FROM usage WHERE task_id = ?1 AND unit = 'tokens' AND scope_id = ?2",
+        rusqlite::params![receipt.task_id.get(), turn2.get().to_string()],
+    )
+    .unwrap();
+    let partial = core.inspect_sync(receipt.task_id).unwrap();
+    assert_eq!(partial.metrics.tokens, Some(120));
+    assert!(
+        partial.metrics.tokens_partial,
+        "a missing turn total marks coverage partial instead of inventing zero"
+    );
+}
+
+#[test]
+fn turn_timing_outcome_and_usage_survive_reopen() {
+    let (_temp, core, adapter, project, _clock) = setup();
+    let state = _temp.state.join("history.sqlite");
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "Persist evidence", 304);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    wait_events(&core, receipt.task_id, 1);
+    let turn_scope = receipt.turn_id.get().to_string();
+    tx.send(usage(
+        UsageScope::Turn,
+        &turn_scope,
+        Metric::Tokens,
+        "tokens",
+        Basis::Reported,
+        "780",
+        1,
+    ))
+    .unwrap();
+    tx.send(Observation::Terminal {
+        state: TurnState::Completed,
+        text: Some("Done and reported".into()),
+        reason: None,
+    })
+    .unwrap();
+    wait_metric(&core, receipt.task_id, |m| {
+        m.tokens == Some(780)
+            && core.inspect_sync(receipt.task_id).unwrap().turns[0].state == TurnState::Completed
+    });
+    drop(tx);
+    drop(core);
+    let state_dir = _temp.state.clone();
+    let adapter2 = Scripted::new();
+    let core2 = {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match Core::open_with_registry(
+                &state_dir,
+                vec![preset()],
+                vec![adapter2.clone() as Arc<dyn Adapter>],
+                Arc::new(ManualClock::new(20_000)),
+            ) {
+                Ok(core) => break core,
+                Err(Error::AlreadyOpen) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("reopen failed: {error}"),
+            }
+        }
+    };
+    let detail = core2.inspect_sync(receipt.task_id).unwrap();
+    assert_eq!(detail.turns.len(), 1);
+    let turn = &detail.turns[0];
+    assert_eq!(turn.state, TurnState::Completed);
+    assert_eq!(turn.final_text.as_deref(), Some("Done and reported"));
+    assert!(turn.ended_at.is_some() && turn.elapsed_ms >= 0);
+    assert!(turn.outcome.contains(&Evidence::Unverified));
+    assert_eq!(detail.metrics.tokens, Some(780));
+    assert!(detail
+        .usage
+        .iter()
+        .any(|row| row.scope == UsageScope::Turn && row.amount.as_str() == "780"));
+    assert!(Connection::open(&state).is_ok());
+}
