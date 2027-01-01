@@ -7,7 +7,7 @@ Covers: AC-9, AC-25
 Builds: overview, inspect, Project, Task; INV-1, INV-4, INV-6
 Blocked by: 09, 12
 Size: small
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 8984b18 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
