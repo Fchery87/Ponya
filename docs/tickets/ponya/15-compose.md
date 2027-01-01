@@ -7,7 +7,7 @@ Covers: AC-1, AC-2, AC-3, AC-4, AC-20, AC-21, AC-26, AC-27
 Builds: Slint composer, projects, presets, prepare, send; INV-2–3
 Blocked by: 04, 06
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 29e09d5 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
