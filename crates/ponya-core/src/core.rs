@@ -2,7 +2,9 @@
 //! Dispatch, streaming, control, usage and retention extend this same handle
 //! in later tickets.
 
-use crate::adapter::{Adapter, AgentHandle, ConnectTarget, Observation};
+use crate::adapter::{
+    Adapter, AgentHandle, ConnectTarget, ControlResult, Observation, RequestResolution,
+};
 use crate::api::{BoxFuture, CoreApi, CoreEvent, Error, Subscription, Target};
 use crate::model::{
     AppliedHistoryChange, Binding, Capabilities, Conflict, Delivery, EffectiveSelection, Event,
@@ -773,6 +775,43 @@ impl Core {
                     let _ = &mut partial;
                     changed_event = fetch_event(tx, task_id, state_seq).ok();
                 }
+                Observation::PermissionRequest { key, kind, reason } => {
+                    if matches!(turn.state, TurnState::Stopping | TurnState::Unknown) { return Ok(()); }
+                    let reason = sanitize_summary(&reason).text;
+                    let event_text = sanitize_summary(&format!("Waiting for you: {reason}"));
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "request", &event_text.text, event_text.truncated)?;
+                    tx.execute(
+                        "INSERT INTO requests (turn_id, key, kind, reason, origin_seq, origin_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)                          ON CONFLICT(turn_id, key) DO UPDATE SET kind = excluded.kind, reason = excluded.reason, origin_seq = excluded.origin_seq, origin_at = excluded.origin_at",
+                        params![turn_id.get(), key.as_str(), kind.as_str(), reason, seq, now],
+                    ).map_err(project_error)?;
+                    tx.execute("UPDATE turns SET state = 'waiting-on-you', current = ?1, current_origin_seq = ?2, current_origin_at = ?3, last_live_at = ?4, elapsed_ms = CASE WHEN ?4 > started_at THEN ?4 - started_at ELSE 0 END WHERE id = ?5", params![reason, seq, now, now, turn_id.get()]).map_err(project_error)?;
+                    changed_event = fetch_event(tx, task_id, seq).ok();
+                }
+                Observation::RequestResolved { key, resolution } => {
+                    let had: Option<String> = tx.query_row("SELECT kind FROM requests WHERE turn_id = ?1 AND key = ?2", params![turn_id.get(), key.as_str()], |r| r.get(0)).optional().map_err(project_error)?;
+                    if had.is_none() { return Ok(()); }
+                    tx.execute("DELETE FROM requests WHERE turn_id = ?1 AND key = ?2", params![turn_id.get(), key.as_str()]).map_err(project_error)?;
+                    let remaining: i64 = tx.query_row("SELECT count(*) FROM requests WHERE turn_id = ?1", params![turn_id.get()], |r| r.get(0)).map_err(project_error)?;
+                    let mut outcome = turn.outcome.clone();
+                    let label = match resolution {
+                        RequestResolution::Continued => "continued",
+                        RequestResolution::Cancelled => "cancelled",
+                        RequestResolution::Denied => { outcome.insert(Evidence::Denial { tool: Some(key.as_str().to_owned()), reason: "request denied".into() }); "denied" }
+                        RequestResolution::Expired => { let prior = outcome.iter().filter_map(|e| if let Evidence::ExpiredRequest { count } = e { Some(*count) } else { None }).sum::<u32>(); outcome.retain(|e| !matches!(e, Evidence::ExpiredRequest { .. })); outcome.insert(Evidence::ExpiredRequest { count: prior + 1 }); "expired" }
+                    };
+                    let clean = sanitize_summary(&format!("Request {key} {label}"));
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "request", &clean.text, clean.truncated)?;
+                    let next_state = if remaining == 0 && turn.state == TurnState::WaitingOnYou && resolution != RequestResolution::Cancelled { Some("running") } else { None };
+                    if let Some(next) = next_state {
+                        tx.execute("UPDATE turns SET state = ?1, last_live_at = ?2, elapsed_ms = CASE WHEN ?2 > started_at THEN ?2 - started_at ELSE 0 END WHERE id = ?3", params![next, now, turn_id.get()]).map_err(project_error)?;
+                    } else {
+                        tx.execute("UPDATE turns SET last_live_at = ?1, elapsed_ms = CASE WHEN ?1 > started_at THEN ?1 - started_at ELSE 0 END WHERE id = ?2", params![now, turn_id.get()]).map_err(project_error)?;
+                    }
+                    if matches!(resolution, RequestResolution::Denied | RequestResolution::Expired) {
+                        tx.execute("UPDATE turns SET evidence_json = ?1, evidence_origin_seq = ?2, evidence_origin_at = ?3 WHERE id = ?4", params![serde_json::to_string(&outcome).unwrap_or_else(|_| "[]".into()), seq, now, turn_id.get()]).map_err(project_error)?;
+                    }
+                    changed_event = fetch_event(tx, task_id, seq).ok();
+                }
                 Observation::ReplayBoundary => {}
                 _ => {}
             }
@@ -803,6 +842,123 @@ impl Core {
                 })
             })
             .map(|(detail, _)| detail)
+    }
+
+    pub fn stop_sync(&self, task_id: TaskId, turn_id: TurnId) -> Result<Turn, Error> {
+        let now = self.now_ms();
+        let (_task, turn, handle, adapter) = {
+            let mut store = self.lock_store()?;
+            let (task, turn, handle, preset_id) = store
+                .read(|conn| {
+                    let task = fetch_task(conn, task_id)?;
+                    let turn = fetch_turn(conn, turn_id)?;
+                    if turn.task_id != task_id {
+                        return Err(Error::Missing);
+                    }
+                    let handle = self.inner_handle(task_id, turn_id)?;
+                    let preset_id = task.preset.clone();
+                    Ok((task, turn, handle, preset_id))
+                })?
+                .0;
+            if turn.state.is_terminal() {
+                return Err(Error::Inactive);
+            }
+            if turn.state == TurnState::Stopping {
+                return Err(Error::Stopping);
+            }
+            if turn.state == TurnState::Unknown {
+                return Err(Error::OwnershipUnknown);
+            }
+            if !matches!(turn.state, TurnState::Running | TurnState::WaitingOnYou) {
+                return Err(Error::Inactive);
+            }
+            let handle = handle.ok_or(Error::OwnershipUnknown)?;
+            let preset = self.preset(preset_id.as_str())?;
+            let adapter = self.adapter(preset.adapter.as_str())?;
+            let (_, revision) = store.read(|_| Ok(()))?;
+            store.commit(revision, |tx| {
+                append_event_tx(tx, task_id, turn_id, now, "core", "state", "Stop requested", false)?;
+                tx.execute(
+                    "UPDATE turns SET state = 'stopping', stop_requested_at = ?1, last_live_at = ?1, elapsed_ms = CASE WHEN ?1 > started_at THEN ?1 - started_at ELSE 0 END WHERE id = ?2 AND state IN ('running','waiting-on-you')",
+                    params![now, turn_id.get()],
+                ).map_err(project_error)?;
+                Ok(())
+            })?;
+            (task, turn, handle, adapter)
+        };
+        let result = adapter.cancel(&handle, &turn);
+        let mut store = self.lock_store()?;
+        match result {
+            ControlResult::Requested => {
+                let stopping = store.read(|conn| fetch_turn(conn, turn_id))?.0;
+                drop(store);
+                self.publish(CoreEvent::TaskChanged(task_id));
+                let core = self.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(10_000));
+                    let _ = core.tick_deadlines_sync();
+                });
+                Ok(stopping)
+            }
+            ControlResult::OwnershipUnknown | ControlResult::ContactLost => {
+                let (_, revision) = store.read(|_| Ok(()))?;
+                store.commit(revision, |tx| {
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "core", "diagnostic", "Stop could not be confirmed; the agent may still be working.", true)?;
+                    tx.execute("UPDATE turns SET state = 'unknown', partial = 1, elapsed_ms = CASE WHEN last_live_at > started_at THEN last_live_at - started_at ELSE 0 END WHERE id = ?1", params![turn_id.get()]).map_err(project_error)?;
+                    let _ = seq;
+                    Ok(())
+                })?;
+                let unknown = store.read(|conn| fetch_turn(conn, turn_id))?.0;
+                drop(store);
+                self.publish(CoreEvent::TaskChanged(task_id));
+                Ok(unknown)
+            }
+        }
+    }
+
+    pub fn tick_deadlines_sync(&self) -> Result<usize, Error> {
+        let now = self.now_ms();
+        let mut store = self.lock_store()?;
+        let expired: Vec<(TaskId, TurnId)> = store.read(|conn| {
+            let mut stmt = conn.prepare("SELECT task_id, id FROM turns WHERE state = 'stopping' AND stop_requested_at IS NOT NULL AND stop_requested_at + 10000 <= ?1").map_err(project_error)?;
+            let rows = stmt.query_map(params![now], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))).map_err(project_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (task, turn) = row.map_err(project_error)?;
+                out.push((TaskId::new(task).map_err(|_| Error::Store("invalid task id".into()))?, TurnId::new(turn).map_err(|_| Error::Store("invalid turn id".into()))?));
+            }
+            Ok(out)
+        })?.0;
+        let mut count = 0;
+        for (task_id, turn_id) in expired {
+            let (_, revision) = store.read(|_| Ok(()))?;
+            store.commit(revision, |tx| {
+                append_event_tx(tx, task_id, turn_id, now, "core", "diagnostic", "Stop confirmation deadline passed; the agent may still be working.", true)?;
+                tx.execute("UPDATE turns SET state = 'unknown', partial = 1, elapsed_ms = CASE WHEN last_live_at > started_at THEN last_live_at - started_at ELSE 0 END WHERE id = ?1 AND state = 'stopping'", params![turn_id.get()]).map_err(project_error)?;
+                Ok(())
+            })?;
+            if let Ok(mut handles) = self.inner.handles.lock() {
+                if let Some(handle) = handles.remove(&(task_id, turn_id)) {
+                    handle.close();
+                }
+            }
+            self.publish(CoreEvent::TaskChanged(task_id));
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn inner_handle(
+        &self,
+        task: TaskId,
+        turn: TurnId,
+    ) -> Result<Option<Arc<dyn AgentHandle>>, Error> {
+        let handles = self
+            .inner
+            .handles
+            .lock()
+            .map_err(|_| Error::Store("handle map poisoned".into()))?;
+        Ok(handles.get(&(task, turn)).cloned())
     }
 
     pub fn history_sync(&self, task: TaskId, after: i64, limit: u16) -> Result<HistoryPage, Error> {
@@ -1516,8 +1672,8 @@ impl CoreApi for Core {
     ) -> BoxFuture<'_, Result<Subscription, Error>> {
         Box::pin(async move { self.subscribe_sync(task, after) })
     }
-    fn stop(&self, _task: TaskId, _turn: TurnId) -> BoxFuture<'_, Result<Turn, Error>> {
-        unavailable()
+    fn stop(&self, task: TaskId, turn: TurnId) -> BoxFuture<'_, Result<Turn, Error>> {
+        Box::pin(async move { self.stop_sync(task, turn) })
     }
     fn reconcile(&self, _task: TaskId, _turn: TurnId) -> BoxFuture<'_, Result<Turn, Error>> {
         unavailable()
