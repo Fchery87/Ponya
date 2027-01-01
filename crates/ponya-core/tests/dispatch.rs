@@ -46,12 +46,14 @@ impl Drop for Temp {
     }
 }
 
+type TargetRecord = (Vec<String>, PathBuf);
+
 #[derive(Clone)]
 struct Shared {
     connects: Arc<AtomicUsize>,
     delivers: Arc<AtomicUsize>,
     prompts: Arc<Mutex<Vec<String>>>,
-    targets: Arc<Mutex<Vec<(Vec<String>, PathBuf)>>>,
+    targets: Arc<Mutex<Vec<TargetRecord>>>,
     delivery: Delivery,
     session: u32,
 }
