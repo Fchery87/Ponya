@@ -260,9 +260,10 @@ fn token_end(line: &str, start: usize, structured: bool) -> usize {
             }
         } else if b == b'"' || b == b'\'' {
             quote = Some(b);
-        } else if b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'}' | b']') {
-            return cursor;
-        } else if !structured && matches!(b, b'<' | b'>') {
+        } else if b.is_ascii_whitespace()
+            || matches!(b, b',' | b';' | b'}' | b']')
+            || (!structured && matches!(b, b'<' | b'>'))
+        {
             return cursor;
         }
         cursor += 1;
