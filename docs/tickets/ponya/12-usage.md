@@ -7,7 +7,7 @@ Covers: AC-10, AC-11, AC-23
 Builds: Usage, Turn, inspect; INV-4, INV-6
 Blocked by: 08
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 76a06f4 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
