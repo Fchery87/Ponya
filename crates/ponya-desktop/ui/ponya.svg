@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Ponya" width="432" height="102" viewBox="0 0 432 102">
+<svg width="102" height="102" aria-hidden="true" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">
+     <defs>
+      <linearGradient id="edge" x1="0" y1="0" x2="0.55" y2="1"><stop stop-color="#ffdfa7"/><stop offset=".54" stop-color="#f2c984"/><stop offset="1" stop-color="#d89f59"/></linearGradient>
+      <linearGradient id="bevel" x1="0" y1="0" x2="0.1" y2="1"><stop stop-color="#c38a49"/><stop offset="1" stop-color="#edb266"/></linearGradient>
+     </defs>
+     <g id="ponya-emblem" fill="url(#edge)">
+      <path d="M24 0 29 6 25.9 11H22L19 6Z"/>
+      <path d="M17.5 14h13l-1 16L24 48l-5.5-18Z"/>
+      <path fill="url(#bevel)" d="M24 18 30.5 14l-1 16L24 48Z"/>
+      <path d="M14 6 15.5 25C8 21 5 18 2 11l9 4ZM34 6 32.5 25C40 21 43 18 46 11l-9 4Z"/>
+      <path d="M1 19l15 10 2.5 10C10 35 4 28 1 19ZM47 19 32 29l-2.5 10C38 35 44 28 47 19Z"/>
+     </g>
+    </svg>
+<svg x="132" y="22.43" width="300" height="57.14" aria-hidden="true" viewBox="0 0 168 32" fill="#f0f0f2" fill-rule="evenodd" xmlns="http://www.w3.org/2000/svg">
+     <path d="M0 1h13.5Q25 1 25 11T13.5 21H6v10H0Zm6 5v10h7.3q5.5 0 5.5-5t-5.5-5Z"/>
+     <path d="M47 .5a15.5 15.5 0 1 1 0 31 15.5 15.5 0 1 1 0-31Zm0 5.5a9.5 10 0 1 0 0 20 9.5 10 0 1 0 0-20Z"/>
+     <path d="M72 31V1h5.5L93 21V1h5.8v30h-5.4L77.8 11v20Z"/>
+     <path d="M106 1h7l8.4 13.4L130 1h6.7l-12.4 19v11h-6V20Z"/>
+     <path d="M136 31 149 1h6l13 30h-6.7L152 8l-5.2 13h8.2l2 5h-12.3l-2 5Z"/>
+    </svg>
+</svg>
