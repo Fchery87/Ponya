@@ -7,7 +7,7 @@ Covers: AC-2, AC-3, AC-4
 Builds: Preset, Target, Selection, presets, prepare, probe; INV-2, INV-7
 Blocked by: 02, 03
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at a88774e (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
