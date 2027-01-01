@@ -54,7 +54,6 @@ fn open(temp: &Temp, clock: Arc<ManualClock>) -> Core {
 struct Seeded {
     task: TaskId,
     turn: TurnId,
-    session: String,
 }
 
 fn seed_task(
