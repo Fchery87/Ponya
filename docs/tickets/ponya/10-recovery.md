@@ -7,7 +7,7 @@ Covers: AC-15, AC-29
 Builds: Binding, Turn, open, reconcile, check; INV-1, INV-3, INV-5
 Blocked by: 09
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at a080f27 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
