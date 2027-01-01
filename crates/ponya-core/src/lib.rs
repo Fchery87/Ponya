@@ -11,9 +11,8 @@ pub mod store;
 
 pub use core::{Clock, Core, ManualClock, SystemClock};
 
-/// First-party adapters shipped with Ponya. OpenCode is registered here;
-/// Antigravity is added in ticket 22 and structured CLI presets resolve by
-/// their explicit adapter keys.
+/// First-party ACP adapters shipped with Ponya. Structured CLI presets resolve
+/// by their explicit adapter keys and are registered alongside these.
 pub fn default_adapters() -> Vec<std::sync::Arc<dyn adapter::Adapter>> {
-    vec![acp::AcpAdapter::opencode()]
+    vec![acp::AcpAdapter::opencode(), acp::AcpAdapter::antigravity()]
 }

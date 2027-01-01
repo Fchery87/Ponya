@@ -255,6 +255,13 @@ fn parse_models(result: &Value) -> (Vec<ModelOption>, Option<Key>, Option<Key>) 
     {
         selected_model = Key::parse(current).ok();
     }
+    if let Some(model_id) = &selected_model {
+        if let Some(model) = models.iter().find(|m| &m.id == model_id) {
+            if model.efforts.is_empty() {
+                selected_effort = None;
+            }
+        }
+    }
     (models, selected_model, selected_effort)
 }
 
@@ -638,8 +645,21 @@ impl Adapter for AcpAdapter {
                                                 .get("status")
                                                 .and_then(Value::as_str)
                                                 .unwrap_or("running");
+                                            let tool_name = sanitize_tool_name(name).text;
+                                            let lower_status = status.to_lowercase();
+                                            if lower_status.contains("fail")
+                                                || lower_status.contains("denied")
+                                                || lower_status.contains("reject")
+                                            {
+                                                let _ = tx.send(Observation::Denial {
+                                                    tool: Some(tool_name.clone()),
+                                                    reason: format!(
+                                                        "Tool call finished with status {status}"
+                                                    ),
+                                                });
+                                            }
                                             let _ = tx.send(Observation::Tool {
-                                                name: sanitize_tool_name(name).text,
+                                                name: tool_name,
                                                 text: status.to_owned(),
                                             });
                                         }
