@@ -16,25 +16,25 @@ Rust workspace, native Slint UI on Omarchy/Linux, private SQLite state. OpenCode
 
 - [Approved specification](docs/specs/ponya.md) and [implementation tickets](docs/ponya-plan.md) define delivery. [Roadmap](docs/roadmap.md) separates future work.
 - [UX brief](docs/ux/ponya-brief.md) defines scenarios and native performance checks. HTML in `docs/prototypes/ponya/` is for design review only.
-- Planned: crates/ponya-core for the library and crates/ponya-desktop for the application. No application code exists at the plan commit.
+- Planned: crates/ponya-desktop for the application. No native UI code exists yet.
 
 ## Architecture and data
 
 - **Layers:** Slint owns drafts, focus and UI state. Core validates explicit commands and schedules per-task workers. Adapters translate wire evidence. Only the core writer mutates SQLite. Keep provider I/O outside transactions.
-- **Data shapes:** planned crates/ponya-core/src/model.rs owns Project, Preset, Task, Binding, Turn, Request, Event, Usage and Retention. Sibling api.rs, adapter.rs and store.rs own the API, transport trait and persistence respectively. Import types from their single home. See the [design](docs/specs/ponya.md#data-model).
-- **Schema changes:** start with schema v1; use forward numbered additive transactional migrations. Reject writes to a newer schema.
+- **Data shapes:** crates/ponya-core/src/model.rs owns Project, Preset, Task, Binding, Turn, Request, Event, Usage and Retention. Sibling api.rs, adapter.rs and store.rs own the API, transport trait and persistence respectively. Import types from their single home. See the [design](docs/specs/ponya.md#data-model).
+- **Schema changes:** schema v1 lives in crates/ponya-core/migrations/001_init.sql; use forward numbered additive transactional migrations. Reject writes to a newer schema.
 - **Units and formats:** positive non-reused i64 local IDs, one UUID per send, opaque provider identities, canonical directories, UTC milliseconds, monotonic durations in milliseconds, exact decimal currency amounts with explicit scope and source. Missing measures remain unavailable.
 - **UI design:** [DESIGN.md](DESIGN.md), [chat study](docs/prototypes/ponya/chat-workspace.html) and [approved SVG](docs/prototypes/ponya/ponya.svg). Keep the persistent composer, searchable rail, stable focus and accessible text plus icons. Slint requires a native trial before full UI development.
-- **Example to copy:** no implemented feature yet. First reference will be project save/reopen in ticket 02: API → store → private SQLite → snapshot, checked against a temporary store.
+- **Example to copy:** no implemented feature yet. Ticket 01 built the contract and schema; ticket 02 builds project save/reopen as the first API → store → private SQLite → snapshot path.
 
 ## Commands
 
-All commands below are planned, not run yet. Ticket 01 creates the Cargo workspace, verifies the core checks and updates this file. Ticket 04 introduces the desktop command. No CI is configured. If added, CI runs the same check command.
+Ticket 01 ran every check below on 2027-01-01 (`cargo test -p ponya-core --test contract`: 4 passed). Ticket 04 introduces the desktop executable; no live provider turns are used by these checks. No CI is configured. If added, CI runs the same check command.
 
 | Task | Command |
 |---|---|
-| Fetch dependencies after vetting and initial lockfile | `cargo fetch --locked` |
-| Run locally (synthetic data) | `cargo run --locked -p ponya-desktop -- --demo` |
+| Fetch dependencies | `cargo fetch --locked` |
+| Run locally (synthetic data) | `cargo run --locked -p ponya-desktop -- --demo` (planned for ticket 04) |
 | Test (all) | `cargo test --locked --workspace` |
 | Test (one file) | `cargo test --locked -p ponya-core --test contract` |
 | Lint | `cargo clippy --locked --workspace --all-targets -- -D warnings` |
@@ -42,7 +42,7 @@ All commands below are planned, not run yet. Ticket 01 creates the Cargo workspa
 | Type check | `cargo check --locked --workspace --all-targets` |
 | Build | `cargo build --locked --workspace` |
 
-The Shipwright check command is planned, not run yet. Record native GUI observations separately.
+The Shipwright check command is run from AGENTS.md by ticket checks. Record native GUI observations separately.
 
 ## Shipwright workflow
 

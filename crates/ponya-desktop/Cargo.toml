@@ -1,0 +1,9 @@
+[package]
+name = "ponya-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ponya-desktop"
+path = "src/main.rs"
