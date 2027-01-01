@@ -25,7 +25,7 @@ Rust workspace, native Slint UI on Omarchy/Linux, private SQLite state. OpenCode
 - **Schema changes:** schema v1 lives in crates/ponya-core/migrations/001_init.sql; use forward numbered additive transactional migrations. Reject writes to a newer schema.
 - **Units and formats:** positive non-reused i64 local IDs, one UUID per send, opaque provider identities, canonical directories, UTC milliseconds, monotonic durations in milliseconds, exact decimal currency amounts with explicit scope and source. Missing measures remain unavailable.
 - **UI design:** [DESIGN.md](DESIGN.md), [chat study](docs/prototypes/ponya/chat-workspace.html) and [approved SVG](docs/prototypes/ponya/ponya.svg). Keep the persistent composer, searchable rail, stable focus and accessible text plus icons. Slint requires a native trial before full UI development.
-- **Example to copy:** no implemented feature yet. Ticket 01 built the contract and schema; ticket 02 builds project save/reopen as the first API → store → private SQLite → snapshot path.
+- **Example to copy:** project save/reopen in `crates/ponya-core/src/core.rs` (`Core::save_project_sync` / `projects_sync`) through `store.rs` (`Store::read` / `commit`); tests in `crates/ponya-core/tests/projects.rs`.
 
 ## Commands
 
