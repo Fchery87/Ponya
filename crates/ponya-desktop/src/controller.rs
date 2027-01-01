@@ -1621,6 +1621,12 @@ mod tests {
         controller.draft_changed("unsent follow-up draft".into());
         let before = controller.core.inspect_sync(receipt.task_id).unwrap();
         assert_eq!(before.task.title, "Sensitive planning prompt");
+        let events_before = controller
+            .core
+            .history_sync(receipt.task_id, 0, 50)
+            .unwrap()
+            .events
+            .len();
         assert!(!before.turns[0].outcome.is_empty());
 
         controller.open_privacy().unwrap();
