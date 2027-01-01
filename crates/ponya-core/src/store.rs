@@ -3,7 +3,6 @@
 
 use crate::api::Error;
 use rusqlite::Connection;
-use std::path::Path;
 
 pub const SCHEMA_VERSION: i64 = 1;
 pub const MIGRATION_1: &str = include_str!("../migrations/001_init.sql");
@@ -20,12 +19,7 @@ impl Store {
         Ok(Self { conn })
     }
 
-    pub fn open_path(path: &Path) -> Result<Self, Error> {
-        let mut conn = Connection::open(path).map_err(store_err)?;
-        configure(&conn).map_err(store_err)?;
-        migrate(&mut conn)?;
-        Ok(Self { conn })
-    }
+    // Private state-directory opening is added with ticket 02's permissions and lock checks.
 
     pub fn schema_version(&self) -> Result<i64, Error> {
         self.conn

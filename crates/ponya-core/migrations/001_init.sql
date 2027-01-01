@@ -17,6 +17,7 @@ CREATE TABLE tasks (
     project_id INTEGER NOT NULL REFERENCES projects(id),
     title TEXT NOT NULL,
     title_origin_seq INTEGER,
+    title_origin_at INTEGER,
     dir TEXT NOT NULL,
     preset_id TEXT NOT NULL,
     next_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_seq >= 1),
@@ -33,7 +34,8 @@ CREATE TABLE bindings (
     version TEXT NOT NULL,
     account TEXT,
     session_id TEXT,
-    session_key TEXT UNIQUE
+    session_key TEXT UNIQUE,
+    CHECK ((session_id IS NULL) = (session_key IS NULL))
 );
 
 CREATE TABLE turns (
@@ -54,12 +56,16 @@ CREATE TABLE turns (
     policy TEXT,
     current TEXT,
     current_origin_seq INTEGER,
+    current_origin_at INTEGER,
     final_text TEXT,
     final_origin_seq INTEGER,
+    final_origin_at INTEGER,
     failure TEXT,
     failure_origin_seq INTEGER,
+    failure_origin_at INTEGER,
     evidence_json TEXT NOT NULL DEFAULT '{}',
     evidence_origin_seq INTEGER,
+    evidence_origin_at INTEGER,
     UNIQUE(task_id, number),
     UNIQUE(task_id, id)
 );
@@ -73,6 +79,7 @@ CREATE TABLE requests (
     kind TEXT NOT NULL CHECK (kind IN ('permission','question')),
     reason TEXT NOT NULL,
     origin_seq INTEGER,
+    origin_at INTEGER,
     PRIMARY KEY (turn_id, key)
 );
 

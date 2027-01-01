@@ -7,7 +7,7 @@ use crate::model::{
     Basis, Binding, Capabilities, Decimal, Delivery, Key, Metric, OpaqueId, Preset, RequestKind,
     Selection, Source, Turn, TurnId, TurnState, UsageScope,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A single normalized observation from a connection or a scripted peer.
@@ -102,17 +102,49 @@ pub enum CheckResult {
     Inconclusive,
 }
 
+/// The target is fixed before adapter work starts. `capabilities` passed to
+/// `connect` must come from `probe` so only validated options are enabled.
+#[derive(Debug, Clone)]
+pub enum ConnectTarget {
+    New {
+        preset: Preset,
+        dir: PathBuf,
+    },
+    Resume {
+        preset: Preset,
+        dir: PathBuf,
+        binding: Binding,
+    },
+}
+
+impl ConnectTarget {
+    pub fn preset(&self) -> &Preset {
+        match self {
+            Self::New { preset, .. } | Self::Resume { preset, .. } => preset,
+        }
+    }
+    pub fn dir(&self) -> &Path {
+        match self {
+            Self::New { dir, .. } | Self::Resume { dir, .. } => dir,
+        }
+    }
+    pub fn binding(&self) -> Option<&Binding> {
+        match self {
+            Self::New { .. } => None,
+            Self::Resume { binding, .. } => Some(binding),
+        }
+    }
+}
+
 pub struct ConnectResult {
     pub handle: Arc<dyn AgentHandle>,
     pub binding: Binding,
 }
 
-/// A provider process or test peer bound to one exact session/execution.
+/// Low-level connection implemented by each adapter. Ponya's core only calls
+/// it through `Adapter` methods (`deliver`, `observe`, `cancel`, `check`).
 pub trait AgentHandle: Send + Sync {
-    /// Consume the single permission to deliver this turn's prompt. The core
-    /// commits the turn before calling this exactly once.
     fn deliver(&self, turn: &Turn, prompt: &str) -> Result<Delivery, Error>;
-    /// Return the observation stream. Implementations normally allow one call.
     fn observations(&self) -> Box<dyn Iterator<Item = Observation> + Send>;
     fn cancel(&self, turn_id: TurnId) -> ControlResult;
     fn close(&self);
@@ -129,15 +161,19 @@ pub trait Adapter: Send + Sync {
     ) -> Result<Capabilities, Error>;
     fn connect(
         &self,
-        preset: &Preset,
-        dir: &Path,
+        target: ConnectTarget,
         selection: &Selection,
-        binding: Option<&Binding>,
+        capabilities: &Capabilities,
     ) -> Result<ConnectResult, Error>;
+    fn deliver(
+        &self,
+        handle: &Arc<dyn AgentHandle>,
+        turn: &Turn,
+        prompt: &str,
+    ) -> Result<Delivery, Error>;
+    fn observe(&self, handle: Arc<dyn AgentHandle>)
+        -> Box<dyn Iterator<Item = Observation> + Send>;
+    fn cancel(&self, handle: &Arc<dyn AgentHandle>, turn: &Turn) -> ControlResult;
     /// Read-only status check that never submits a prompt or a permission choice.
     fn check(&self, preset: &Preset, binding: &Binding, turn: &Turn) -> CheckResult;
 }
-
-// Keep the public alias here so downstream crates do not need to import the
-// internal placeholder above. It is removed in the first implementation ticket.
-pub type ObservationType = Observation;

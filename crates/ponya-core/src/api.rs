@@ -8,8 +8,14 @@ use crate::model::{
 };
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::mpsc::Receiver;
+
+/// A future returned by the core API. The desktop can poll it from its event
+/// loop or run it on a worker; provider I/O never belongs on the render thread.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -135,38 +141,60 @@ pub struct Subscription {
     pub omitted: BTreeMap<TaskId, i64>,
 }
 
-/// The internal API described in the specification. `Core` implements it;
-/// tests and desktop code talk only to this seam.
-pub trait CoreApi {
-    fn projects(&self) -> Result<Vec<Project>, Error>;
+/// The internal asynchronous API described in the specification. `Core`
+/// implements it; tests and desktop code talk only to this seam.
+pub trait CoreApi: Send + Sync {
+    fn open(state_dir: PathBuf) -> BoxFuture<'static, Result<Self, Error>>
+    where
+        Self: Sized;
+
+    fn projects(&self) -> BoxFuture<'_, Result<Vec<Project>, Error>>;
     fn save_project(
         &self,
         id: Option<ProjectId>,
         name: String,
         dir: PathBuf,
-    ) -> Result<Project, Error>;
-    fn presets(&self) -> Result<PresetList, Error>;
-    fn prepare(&self, target: Target, selection: Selection) -> Result<PreparedLaunch, Error>;
+    ) -> BoxFuture<'_, Result<Project, Error>>;
+    fn presets(&self) -> BoxFuture<'_, Result<PresetList, Error>>;
+    fn prepare(
+        &self,
+        target: Target,
+        selection: Selection,
+    ) -> BoxFuture<'_, Result<PreparedLaunch, Error>>;
     fn send(
         &self,
         submission: uuid::Uuid,
         target: Target,
         selection: Selection,
         prompt: String,
-    ) -> Result<SendReceipt, Error>;
-    fn receipt(&self, submission: uuid::Uuid) -> Result<SendReceipt, Error>;
-    fn overview(&self, project: Option<ProjectId>) -> Result<WorkspaceOverview, Error>;
-    fn inspect(&self, task: TaskId) -> Result<TaskDetail, Error>;
-    fn history(&self, task: TaskId, after: i64, limit: u16) -> Result<HistoryPage, Error>;
+    ) -> BoxFuture<'_, Result<SendReceipt, Error>>;
+    fn receipt(&self, submission: uuid::Uuid) -> BoxFuture<'_, Result<SendReceipt, Error>>;
+    fn overview(
+        &self,
+        project: Option<ProjectId>,
+    ) -> BoxFuture<'_, Result<WorkspaceOverview, Error>>;
+    fn inspect(&self, task: TaskId) -> BoxFuture<'_, Result<TaskDetail, Error>>;
+    fn history(
+        &self,
+        task: TaskId,
+        after: i64,
+        limit: u16,
+    ) -> BoxFuture<'_, Result<HistoryPage, Error>>;
     fn subscribe(
         &self,
         task: Option<TaskId>,
         after: BTreeMap<TaskId, i64>,
-    ) -> Result<Subscription, Error>;
-    fn stop(&self, task: TaskId, turn: TurnId) -> Result<Turn, Error>;
-    fn reconcile(&self, task: TaskId, turn: TurnId) -> Result<Turn, Error>;
-    fn preview_history(&self, change: HistoryChange) -> Result<HistoryPreview, Error>;
-    fn confirm_history(&self, preview: uuid::Uuid) -> Result<AppliedHistoryChange, Error>;
+    ) -> BoxFuture<'_, Result<Subscription, Error>>;
+    fn stop(&self, task: TaskId, turn: TurnId) -> BoxFuture<'_, Result<Turn, Error>>;
+    fn reconcile(&self, task: TaskId, turn: TurnId) -> BoxFuture<'_, Result<Turn, Error>>;
+    fn preview_history(
+        &self,
+        change: HistoryChange,
+    ) -> BoxFuture<'_, Result<HistoryPreview, Error>>;
+    fn confirm_history(
+        &self,
+        preview: uuid::Uuid,
+    ) -> BoxFuture<'_, Result<AppliedHistoryChange, Error>>;
 }
 
 /// A read-only helper used by overview-style callers.

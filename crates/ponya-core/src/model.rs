@@ -1,12 +1,51 @@
 //! Shared domain types for Ponya. Every layer imports these definitions.
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 use uuid::Uuid;
+
+mod os_args {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    pub fn serialize<S: Serializer>(args: &[OsString], serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+        bytes.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<OsString>, D::Error> {
+        let bytes = Vec::<Vec<u8>>::deserialize(deserializer)?;
+        Ok(bytes.into_iter().map(OsString::from_vec).collect())
+    }
+}
+
+/// Persist literal process arguments as JSON arrays of bytes so non-UTF-8
+/// values survive exactly as passed to the operating system.
+pub fn encode_args(args: &[OsString]) -> String {
+    let bytes: Vec<&[u8]> = args
+        .iter()
+        .map(|arg| {
+            use std::os::unix::ffi::OsStrExt;
+            arg.as_bytes()
+        })
+        .collect();
+    serde_json::to_string(&bytes).unwrap_or_else(|_| "[]".into())
+}
+
+pub fn decode_args(encoded: &str) -> Result<Vec<OsString>, serde_json::Error> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = serde_json::from_str::<Vec<Vec<u8>>>(encoded)?;
+    Ok(bytes.into_iter().map(OsString::from_vec).collect())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
@@ -31,9 +70,16 @@ impl std::error::Error for ModelError {}
 
 macro_rules! local_id {
     ($($name:ident),* $(,)?) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         #[serde(transparent)]
         pub struct $name(pub i64);
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let value = i64::deserialize(deserializer)?;
+                Self::new(value).map_err(D::Error::custom)
+            }
+        }
 
         impl $name {
             pub fn new(value: i64) -> Result<Self, ModelError> {
@@ -58,9 +104,16 @@ macro_rules! local_id {
 local_id!(ProjectId, TaskId, TurnId);
 
 /// A validated identifier used for presets, models, efforts and source labels.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Key(String);
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(value).map_err(D::Error::custom)
+    }
+}
 
 impl Key {
     pub fn parse(value: impl AsRef<str>) -> Result<Self, ModelError> {
@@ -119,9 +172,16 @@ impl PartialEq<&str> for Key {
 }
 
 /// Opaque provider identifiers are stored and compared, never interpreted.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct OpaqueId(String);
+
+impl<'de> Deserialize<'de> for OpaqueId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(D::Error::custom)
+    }
+}
 
 impl OpaqueId {
     pub fn new(value: impl Into<String>) -> Result<Self, ModelError> {
@@ -143,9 +203,16 @@ impl fmt::Display for OpaqueId {
 }
 
 /// Exact base-10 amount. No binary floating point is permitted for money.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Decimal(String);
+
+impl<'de> Deserialize<'de> for Decimal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(value).map_err(D::Error::custom)
+    }
+}
 
 impl Decimal {
     pub fn parse(value: impl AsRef<str>) -> Result<Self, ModelError> {
@@ -295,7 +362,6 @@ impl TurnState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
-    Pending,
     Sent,
     DefinitelyFailed,
     Uncertain,
@@ -337,7 +403,8 @@ pub struct Preset {
     pub adapter: Key,
     pub transport: Transport,
     pub executable: PathBuf,
-    pub args: Vec<String>,
+    #[serde(with = "os_args")]
+    pub args: Vec<OsString>,
     pub model: Option<Key>,
     pub effort: Option<Key>,
 }
@@ -410,9 +477,10 @@ pub struct Binding {
     pub adapter: Key,
     pub transport: Transport,
     pub executable: PathBuf,
-    pub args: Vec<String>,
+    #[serde(with = "os_args")]
+    pub args: Vec<OsString>,
     pub version: String,
-    pub account: Option<OpaqueId>,
+    pub account: Option<Key>,
     pub session_id: Option<OpaqueId>,
     pub session_key: Option<OpaqueId>,
 }
@@ -442,6 +510,7 @@ impl RequestKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
+    pub turn: TurnId,
     pub key: Key,
     pub kind: RequestKind,
     pub reason: String,
@@ -453,14 +522,26 @@ pub struct Denial {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutcomeEvidence {
-    pub claims: Vec<String>,
-    pub denials: Vec<Denial>,
-    pub limitations: Vec<String>,
-    pub unresolved_input: bool,
-    pub expired_requests: u32,
-    pub unverified: bool,
+/// Durable outcome evidence. Claims, limitations and reasons are attributed to
+/// the agent or the observed tool; a finished turn alone is never proof of work.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    AgentClaim {
+        text: String,
+    },
+    Denial {
+        tool: Option<String>,
+        reason: String,
+    },
+    ExpiredRequest {
+        count: u32,
+    },
+    UnresolvedInput,
+    Limitation {
+        text: String,
+    },
+    Unverified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,7 +564,7 @@ pub struct Turn {
     pub current: Option<String>,
     pub final_text: Option<String>,
     pub failure: Option<String>,
-    pub evidence: OutcomeEvidence,
+    pub outcome: BTreeSet<Evidence>,
     pub requests: Vec<Request>,
 }
 
@@ -622,16 +703,19 @@ impl Default for Retention {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskRecord {
+pub struct Task {
     pub id: TaskId,
-    pub project_id: ProjectId,
+    pub project: ProjectId,
     pub title: String,
     pub dir: PathBuf,
-    pub preset_id: Key,
+    pub preset: Key,
     pub next_seq: i64,
     pub omitted_through: i64,
     pub created_at: i64,
 }
+
+/// Compatibility name used by callers that distinguish the raw task row.
+pub type TaskRecord = Task;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TaskMetrics {
@@ -647,7 +731,7 @@ pub struct TaskMetrics {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDetail {
-    pub task: TaskRecord,
+    pub task: Task,
     pub binding: Option<Binding>,
     pub turns: Vec<Turn>,
     pub metrics: TaskMetrics,
@@ -657,12 +741,6 @@ pub struct TaskDetail {
 impl TaskDetail {
     pub fn latest_turn(&self) -> Option<&Turn> {
         self.turns.last()
-    }
-    pub fn can_resume(&self) -> bool {
-        self.binding
-            .as_ref()
-            .is_some_and(|b| b.session_id.is_some())
-            && self.latest_turn().is_some_and(|t| t.state.is_terminal())
     }
 }
 
