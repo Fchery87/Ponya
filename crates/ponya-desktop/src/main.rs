@@ -44,6 +44,7 @@ fn apply_view(
     data.set_path(view.path.clone().into());
     data.set_can_stop(view.can_stop);
     data.set_new_output(view.new_output);
+    data.set_can_reconcile(view.can_reconcile);
     data.set_overview(view.overview.clone().into());
     data.set_filter(view.filter.clone().into());
     data.set_empty_title(view.empty_title.clone().into());
@@ -179,7 +180,7 @@ fn run_core(core: Core) -> Result<(), Error> {
         let weak = ui.as_weak();
         let sessions = sessions.clone();
         let messages = messages.clone();
-        ui.global::<Logic>().on_path_click(move || {
+        ui.global::<Logic>().on_reconcile(move || {
             let _ = controller.borrow_mut().reconcile();
             if let Some(ui) = weak.upgrade() {
                 let view = controller.borrow_mut().view();
@@ -187,6 +188,7 @@ fn run_core(core: Core) -> Result<(), Error> {
             }
         });
     }
+    ui.global::<Logic>().on_path_click(|| {});
     {
         let controller = controller.clone();
         let weak = ui.as_weak();
