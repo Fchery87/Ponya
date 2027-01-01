@@ -7,7 +7,7 @@ Covers: Shared prerequisite; delivery criteria are assigned to the dependent tic
 Builds: Project, open, projects, save_project, read, commit; INV-1, INV-3, INV-7
 Blocked by: 01
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at dbc3d9b (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
