@@ -395,6 +395,7 @@ export component AppWindow inherits Window {
                     padding-bottom: 12px;
                     spacing: 7px;
                     if AppData.notice != "" : Rectangle {
+                        height: noticeText.preferred-height + 20px;
                         background: #ffce8810;
                         border-width: 1px;
                         border-color: #e8b66d66;
@@ -404,7 +405,7 @@ export component AppWindow inherits Window {
                             padding-right: 12px;
                             padding-top: 8px;
                             padding-bottom: 8px;
-                            Text { text: AppData.notice; color: #f2c984; font-size: 13px; wrap: word-wrap; }
+                            noticeText := Text { text: AppData.notice; color: #f2c984; font-size: 13px; wrap: word-wrap; }
                         }
                     }
                     HorizontalLayout {
