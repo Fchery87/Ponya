@@ -7,7 +7,7 @@ Covers: AC-5, AC-6
 Builds: Event, observe, history, subscribe; INV-1, INV-4
 Blocked by: 06
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 69b652c (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
