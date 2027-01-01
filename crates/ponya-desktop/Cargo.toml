@@ -9,6 +9,8 @@ name = "ponya-desktop"
 path = "src/main.rs"
 
 [dependencies]
+ponya-core = { path = "../ponya-core" }
+uuid.workspace = true
 slint.workspace = true
 
 [build-dependencies]
