@@ -1,0 +1,469 @@
+import { ScrollView, TextEdit, Palette, ListView } from "std-widgets.slint";
+
+export struct SessionRow {
+    id: int,
+    title: string,
+    note: string,
+    tone: color,
+    current: bool,
+    age: string,
+}
+export struct ChatRow {
+    id: int,
+    kind: string,
+    title: string,
+    text: string,
+    code: string,
+    expanded: bool,
+    meta: string,
+}
+
+export global AppData {
+    in-out property <[SessionRow]> sessions;
+    in-out property <[ChatRow]> messages;
+    in-out property <int> selected-id;
+    in-out property <string> title;
+    in-out property <string> project;
+    in-out property <string> state-label;
+    in-out property <color> state-color;
+    in-out property <string> notice;
+    in-out property <string> draft;
+    in-out property <string> filter;
+    in-out property <string> model;
+    in-out property <string> effort;
+    in-out property <string> agent;
+    in-out property <string> usage-tokens;
+    in-out property <string> usage-cost;
+    in-out property <string> path;
+    in-out property <bool> can-stop;
+    in-out property <bool> sidebar-visible: true;
+    in-out property <string> overview;
+    in-out property <string> empty-title;
+    in-out property <string> empty-subtitle;
+}
+
+export global Logic {
+    callback select-session(int);
+    callback new-session();
+    callback send();
+    callback stop();
+    callback toggle-message(int);
+    callback draft-changed(string);
+    callback toggle-sidebar();
+    callback model-click();
+    callback effort-click();
+    callback path-click();
+    callback filter-changed(string);
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> available: true;
+    callback clicked();
+    height: 34px;
+    min-width: 38px;
+    border-radius: 8px;
+    background: root.primary ? #edbf78 : #ffffff0b;
+    opacity: root.available ? 1 : 0.42;
+    Text {
+        text: root.label;
+        color: root.primary ? #251c12 : #d5d9e3;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        enabled: root.available;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SessionItem inherits Rectangle {
+    in property <SessionRow> item;
+    callback chosen();
+    height: 62px;
+    border-radius: 9px;
+    background: root.item.current ? #f6c7841a : transparent;
+    border-width: 1px;
+    border-color: root.item.current ? #f6c78438 : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 11px;
+        padding-top: 10px;
+        padding-bottom: 9px;
+        spacing: 9px;
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            border-radius: 4px;
+            background: root.item.tone;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.item.title;
+                color: root.item.current ? #fff4df : #d5d9e3;
+                font-size: 13px;
+                font-weight: root.item.current ? 600 : 400;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.note;
+                color: root.item.tone;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+        Text {
+            text: root.item.age;
+            color: #a1aabc;
+            font-size: 11px;
+        }
+    }
+    TouchArea { clicked => { root.chosen(); } }
+}
+
+component Sidebar inherits Rectangle {
+    background: #141925;
+    border-width: 1px;
+    border-color: #ffffff16;
+    VerticalLayout {
+        spacing: 0px;
+        HorizontalLayout {
+            height: 77px;
+            padding-left: 18px;
+            padding-right: 12px;
+            spacing: 9px;
+            Image {
+                source: @image-url("ponya.svg");
+                width: 144px;
+                height: 34px;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                border-width: 1px;
+                border-color: #ffffff1c;
+                border-radius: 5px;
+                width: 43px;
+                height: 20px;
+                Text {
+                    text: "Demo";
+                    color: #a1aabc;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-left: 15px;
+            padding-right: 15px;
+            padding-bottom: 9px;
+            ActionButton {
+                label: "New chat";
+                primary: true;
+                horizontal-stretch: 1;
+                clicked => { Logic.new-session(); }
+            }
+        }
+        HorizontalLayout {
+            padding-left: 15px;
+            padding-right: 15px;
+            padding-bottom: 9px;
+            Rectangle {
+                height: 35px;
+                horizontal-stretch: 1;
+                background: #ffffff08;
+                border-radius: 8px;
+                if AppData.filter == "" : Text {
+                    x: 11px;
+                    y: 8px;
+                    text: "Search chats";
+                    color: #a1aabc;
+                    font-size: 13px;
+                }
+                TextInput {
+                    x: 11px;
+                    y: 8px;
+                    width: parent.width - 22px;
+                    height: 21px;
+                    text <=> AppData.filter;
+                    font-size: 13px;
+                    color: #f0f0f2;
+                    edited => { Logic.filter-changed(self.text); }
+                }
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            width: 100%;
+            VerticalLayout {
+                padding-left: 9px;
+                padding-right: 9px;
+                padding-top: 4px;
+                spacing: 3px;
+                for s in AppData.sessions : SessionItem {
+                    item: s;
+                    chosen => { Logic.select-session(s.id); }
+                }
+            }
+        }
+        Image {
+            source: @image-url("landscape.svg");
+            width: 100%;
+            height: 105px;
+        }
+        HorizontalLayout {
+            height: 48px;
+            padding-left: 17px;
+            padding-right: 15px;
+            spacing: 7px;
+            Rectangle { width: 6px; height: 6px; border-radius: 3px; background: #96bbff; }
+            Text { text: AppData.overview; color: #c4ccde; font-size: 12px; vertical-alignment: center; }
+        }
+    }
+}
+
+component HeaderButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> shown: true;
+    callback clicked();
+    visible: root.shown;
+    height: 32px;
+    min-width: 32px;
+    border-radius: 7px;
+    background: transparent;
+    Text {
+        text: root.label;
+        color: #a1aabc;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+export component AppWindow inherits Window {
+    in-out property <length> window-width: 1280px;
+    in-out property <length> window-height: 840px;
+    in-out property <bool> compact: root.width < 780px;
+    in-out property <bool> rail-open: true;
+    title: "Ponya — Chat workspace";
+    width: root.window-width;
+    height: root.window-height;
+    preferred-width: 1280px;
+    preferred-height: 840px;
+    background: #0e1118;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+        if !root.compact && AppData.sidebar-visible : Sidebar { width: 270px; height: 100%; }
+        Rectangle {
+            horizontal-stretch: 1;
+            background: #0e1118;
+            VerticalLayout {
+                spacing: 0px;
+                HorizontalLayout {
+                    height: 57px;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 10px;
+                    if root.compact : HeaderButton {
+                        label: "☰";
+                        clicked => { Logic.toggle-sidebar(); }
+                    }
+                    Text { text: AppData.project; color: #a1aabc; font-size: 13px; vertical-alignment: center; }
+                    Text { text: "/"; color: #515b70; font-size: 13px; vertical-alignment: center; }
+                    Text { text: AppData.title; color: #f0f0f2; font-size: 14px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    HeaderButton {
+                        label: "◫";
+                        shown: !root.compact;
+                        clicked => { Logic.toggle-sidebar(); }
+                    }
+                }
+                Rectangle { height: 1px; background: #ffffff16; }
+                Rectangle {
+                    vertical-stretch: 1;
+                    width: 100%;
+                    background: #0e1118;
+                    if AppData.messages.length == 0 : VerticalLayout {
+                        padding-top: 100px;
+                        spacing: 12px;
+                        Image { source: @image-url("ponya.svg"); width: 70px; height: 70px; }
+                        Text { text: AppData.empty-title; color: #fff3dc; font-size: 30px; horizontal-alignment: center; }
+                        Text { text: AppData.empty-subtitle; color: #a1aabc; font-size: 14px; horizontal-alignment: center; wrap: word-wrap; }
+                    }
+                    ListView {
+                        width: 100%;
+                        height: 100%;
+                        for m in AppData.messages : VerticalLayout {
+                            padding-left: max(20px, root.width * 0.09);
+                            padding-right: max(20px, root.width * 0.09);
+                            padding-top: 9px;
+                            padding-bottom: 9px;
+                            spacing: 6px;
+                            if m.kind == "history" : HorizontalLayout {
+                                Text { text: m.text; color: #a1aabc; font-size: 13px; font-family: "monospace"; horizontal-stretch: 1; }
+                            }
+                            if m.kind == "user" : HorizontalLayout {
+                                alignment: end;
+                                Rectangle {
+                                    width: min(620px, body.preferred-width + 34px);
+                                    background: #242d40;
+                                    border-radius: 15px;
+                                    border-bottom-right-radius: 4px;
+                                    HorizontalLayout {
+                                        padding-left: 17px;
+                                        padding-right: 17px;
+                                        padding-top: 11px;
+                                        padding-bottom: 11px;
+                                        body := Text {
+                                            text: m.text;
+                                            color: #ecf0fb;
+                                            font-size: 15px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                            if m.kind == "agent" : VerticalLayout {
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle { width: 24px; height: 24px; border-radius: 7px; background: #262c39; border-width: 1px; border-color: #ffffff24; }
+                                    Text { text: m.title; color: #f0f0f2; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                                    Text { text: m.meta; color: #a1aabc; font-size: 12px; vertical-alignment: center; }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 33px;
+                                    Text { text: m.text; color: #d5d9e3; font-size: 15px; wrap: word-wrap; }
+                                }
+                            }
+                            if m.kind == "tool" : VerticalLayout {
+                                spacing: 5px;
+                                Rectangle {
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: #ffffff05;
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        spacing: 7px;
+                                        Text { text: m.expanded ? "▾" : "▸"; color: #a1aabc; font-size: 13px; vertical-alignment: center; }
+                                        Text { text: m.title; color: #a1aabc; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                                        Text { text: m.meta; color: #8b96aa; font-size: 12px; vertical-alignment: center; }
+                                    }
+                                    TouchArea { clicked => { Logic.toggle-message(m.id); } }
+                                }
+                                if m.expanded : Rectangle {
+                                    background: #121722;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: #ffffff1a;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 7px;
+                                        HorizontalLayout {
+                                            Text { text: m.title; color: #f2c984; font-size: 13px; }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
+                                        TextEdit {
+                                            text: m.code;
+                                            read-only: true;
+                                            width: 100%;
+                                            height: 108px;
+                                            font-family: "monospace";
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: #ffffff16; }
+                VerticalLayout {
+                    padding-left: max(20px, root.width * 0.05);
+                    padding-right: max(20px, root.width * 0.05);
+                    padding-top: 8px;
+                    padding-bottom: 12px;
+                    spacing: 7px;
+                    if AppData.notice != "" : Rectangle {
+                        background: #ffce8810;
+                        border-width: 1px;
+                        border-color: #e8b66d66;
+                        border-radius: 6px;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            Text { text: AppData.notice; color: #f2c984; font-size: 13px; wrap: word-wrap; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { width: 7px; height: 7px; border-radius: 4px; background: AppData.state-color; }
+                        Text { text: AppData.state-label; color: AppData.state-color; font-size: 12px; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { text: AppData.usage-tokens + "   " + AppData.usage-cost; color: #a1aabc; font-size: 12px; vertical-alignment: center; }
+                    }
+                    Rectangle {
+                        background: #1b2231;
+                        border-width: 1px;
+                        border-color: #414a5d;
+                        border-radius: 16px;
+                        height: 124px;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 5px;
+                            TextEdit {
+                                text <=> AppData.draft;
+                                width: 100%;
+                                height: 61px;
+                                wrap: word-wrap;
+                                font-size: 15px;
+                                placeholder-text: "Message " + AppData.agent + "…";
+                                edited(text) => { Logic.draft-changed(text); }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                ActionButton { label: AppData.agent; clicked => { } }
+                                ActionButton { label: AppData.model; clicked => { Logic.model-click(); } }
+                                ActionButton { label: AppData.effort; clicked => { Logic.effort-click(); } }
+                                Rectangle { horizontal-stretch: 1; }
+                                ActionButton {
+                                    label: AppData.can-stop ? "Stop" : "↑";
+                                    primary: !AppData.can-stop;
+                                    available: AppData.can-stop || AppData.draft != "";
+                                    clicked => {
+                                        if AppData.can-stop { Logic.stop(); } else { Logic.send(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: AppData.path; color: #a1aabc; font-size: 12px; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { text: "ACP · CLI permissions unverified"; color: #a1aabc; font-size: 12px; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+    }
+    if root.compact && root.rail-open && AppData.sidebar-visible : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: min(285px, root.width * 0.86);
+        height: 100%;
+        Sidebar { width: 100%; height: 100%; }
+    }
+}

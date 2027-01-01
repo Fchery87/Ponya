@@ -7,3 +7,9 @@ license.workspace = true
 [[bin]]
 name = "ponya-desktop"
 path = "src/main.rs"
+
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build = "=1.19.1"

@@ -16,7 +16,7 @@ Rust workspace, native Slint UI on Omarchy/Linux, private SQLite state. OpenCode
 
 - [Approved specification](docs/specs/ponya.md) and [implementation tickets](docs/ponya-plan.md) define delivery. [Roadmap](docs/roadmap.md) separates future work.
 - [UX brief](docs/ux/ponya-brief.md) defines scenarios and native performance checks. HTML in `docs/prototypes/ponya/` is for design review only.
-- Planned: crates/ponya-desktop for the application. No native UI code exists yet.
+- `crates/ponya-desktop` hosts the native Slint app (`ui/app.slint`, `ui/ponya.svg`, `ui/landscape.svg`). Ticket 04 covers synthetic sessions; core wiring follows in tickets 15–19. Trial notes: [docs/research/slint-trial.md](docs/research/slint-trial.md).
 
 ## Architecture and data
 
@@ -29,12 +29,12 @@ Rust workspace, native Slint UI on Omarchy/Linux, private SQLite state. OpenCode
 
 ## Commands
 
-Ticket 01 ran every check below on 2027-01-01 (`cargo test -p ponya-core --test contract`: 4 passed). Ticket 04 introduces the desktop executable; no live provider turns are used by these checks. No CI is configured. If added, CI runs the same check command.
+Ticket 04 adds the native Slint desktop executable; `cargo run --locked -p ponya-desktop -- --demo` opens the synthetic chat workspace and `--trial` runs the accelerated native trial. No live provider turns are used by these checks. No CI is configured. If added, CI runs the same check command.
 
 | Task | Command |
 |---|---|
 | Fetch dependencies | `cargo fetch --locked` |
-| Run locally (synthetic data) | `cargo run --locked -p ponya-desktop -- --demo` (planned for ticket 04) |
+| Run locally (synthetic data) | `cargo run --locked -p ponya-desktop -- --demo` |
 | Test (all) | `cargo test --locked --workspace` |
 | Test (one file) | `cargo test --locked -p ponya-core --test contract` |
 | Lint | `cargo clippy --locked --workspace --all-targets -- -D warnings` |
