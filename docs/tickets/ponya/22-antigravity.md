@@ -7,7 +7,7 @@ Covers: AC-1, AC-7, AC-17, AC-26, AC-27
 Builds: Preset, ACP capabilities, verified Binding; INV-1–7
 Blocked by: 20
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at fcea107 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
