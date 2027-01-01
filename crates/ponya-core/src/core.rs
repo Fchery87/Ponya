@@ -7,11 +7,11 @@ use crate::adapter::{
 };
 use crate::api::{BoxFuture, CoreApi, CoreEvent, Error, Subscription, Target};
 use crate::model::{
-    AppliedHistoryChange, Binding, Capabilities, Conflict, Delivery, EffectiveSelection, Event,
-    Evidence, HistoryChange, HistoryPage, HistoryPreview, ModelOption, PreparedLaunch, Preset,
-    PresetList, Project, ProjectId, Request, RequestKind, Retention, Selection, SendReceipt, Task,
-    TaskDetail, TaskId, TaskMetrics, TaskSummary, Turn, TurnId, TurnState, Usage, UsageKey,
-    WorkspaceOverview,
+    AppliedHistoryChange, Binding, Capabilities, Conflict, Delivery, Denial, EffectiveSelection,
+    Event, Evidence, HistoryChange, HistoryPage, HistoryPreview, ModelOption, PreparedLaunch,
+    Preset, PresetList, Project, ProjectId, Request, RequestKind, Retention, Selection,
+    SendReceipt, Task, TaskDetail, TaskId, TaskMetrics, TaskSummary, Turn, TurnId, TurnState,
+    Usage, UsageKey, WorkspaceOverview,
 };
 use crate::presets::{default_presets, resolve_executable, validate_trusted_preset};
 use crate::sanitize::{sanitize_event, sanitize_summary};
@@ -860,6 +860,59 @@ impl Core {
         }
         let _ = self.prune_now_sync();
         Ok(())
+    }
+
+    pub fn overview_sync(&self, project: Option<ProjectId>) -> Result<WorkspaceOverview, Error> {
+        let store = self.lock_store()?;
+        store.read(|conn| {
+            let retention = retention_from(conn)?;
+            let mut statement = conn.prepare("SELECT id FROM tasks WHERE (?1 IS NULL OR project_id = ?1) ORDER BY id").map_err(project_error)?;
+            let rows = statement.query_map(params![project.map(ProjectId::get)], |row| row.get::<_, i64>(0)).map_err(project_error)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(TaskId::new(row.map_err(project_error)?).map_err(|_| Error::Store("invalid task id".into()))?);
+            }
+            let mut tasks = Vec::new();
+            for id in ids {
+                let task = fetch_task(conn, id)?;
+                let project = fetch_project(conn, task.project)?;
+                let binding = fetch_binding(conn, id)?;
+                let turns = fetch_turns(conn, id)?;
+                let usage = fetch_usage(conn, id)?;
+                let metrics = compute_metrics(&turns, &usage);
+                let latest = turns.last();
+                let latest_output: Option<String> = conn.query_row("SELECT text FROM events WHERE task_id = ?1 AND kind IN ('output','tool') ORDER BY seq DESC LIMIT 1", params![id.get()], |r| r.get(0)).optional().map_err(project_error)?;
+                let elapsed_ms = turns.iter().fold(0i64, |total, turn| total.saturating_add(turn.elapsed_ms));
+                let timestamp_partial = turns.iter().any(|turn| turn.partial);
+                let outcome = latest.map(|turn| &turn.outcome);
+                let denials: Vec<Denial> = outcome.map(|set| set.iter().filter_map(|item| match item {
+                    Evidence::Denial { tool, reason } => Some(Denial { tool: tool.clone(), reason: reason.clone() }),
+                    _ => None,
+                }).collect()).unwrap_or_default();
+                let unverified = outcome.is_some_and(|set| set.contains(&Evidence::Unverified));
+                let attention_reason = match latest {
+                    Some(turn) if turn.state == TurnState::WaitingOnYou => turn.current.clone().or_else(|| turn.requests.first().map(|r| r.reason.clone())).or_else(|| Some("Waiting for your permission or answer".into())),
+                    Some(turn) if turn.state == TurnState::Unknown => Some("Stop unconfirmed; the agent may still be working".into()),
+                    Some(turn) if turn.state == TurnState::Failed => Some(turn.failure.clone().unwrap_or_else(|| "Turn failed".into())),
+                    Some(turn) if turn.state == TurnState::Interrupted => Some("Turn ended without a final result".into()),
+                    Some(turn) if turn.state == TurnState::Completed && !denials.is_empty() => Some("Permission denied; see outcome evidence".into()),
+                    _ => None,
+                };
+                tasks.push(TaskSummary {
+                    id, project_id: project.id, project_name: project.name, title: task.title, dir: task.dir,
+                    preset_id: task.preset, adapter: binding.as_ref().map(|b| b.adapter.clone()),
+                    transport: binding.as_ref().map(|b| b.transport),
+                    model: latest.and_then(|turn| turn.model.clone()),
+                    effort: latest.and_then(|turn| turn.effort.clone()),
+                    state: latest.map(|turn| turn.state),
+                    attention_reason, current_activity: latest.and_then(|turn| turn.current.clone()),
+                    latest_output: latest_output.or_else(|| latest.and_then(|turn| turn.final_text.clone())),
+                    last_live_at: latest.map(|turn| turn.last_live_at), elapsed_ms, timestamp_partial, metrics,
+                    turn_count: turns.len() as i64, unverified, denials,
+                });
+            }
+            Ok(WorkspaceOverview { tasks, retention })
+        }).map(|(overview, _)| overview)
     }
 
     pub fn inspect_sync(&self, task: TaskId) -> Result<TaskDetail, Error> {
@@ -2350,9 +2403,9 @@ impl CoreApi for Core {
     }
     fn overview(
         &self,
-        _project: Option<ProjectId>,
+        project: Option<ProjectId>,
     ) -> BoxFuture<'_, Result<WorkspaceOverview, Error>> {
-        unavailable()
+        Box::pin(async move { self.overview_sync(project) })
     }
     fn inspect(&self, task: TaskId) -> BoxFuture<'_, Result<TaskDetail, Error>> {
         Box::pin(async move { self.inspect_sync(task) })

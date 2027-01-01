@@ -773,6 +773,8 @@ pub struct TaskSummary {
     pub preset_id: Key,
     pub adapter: Option<Key>,
     pub transport: Option<Transport>,
+    pub model: Option<Key>,
+    pub effort: Option<Key>,
     pub state: Option<TurnState>,
     pub attention_reason: Option<String>,
     pub current_activity: Option<String>,
