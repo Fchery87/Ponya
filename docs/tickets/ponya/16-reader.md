@@ -7,7 +7,7 @@ Covers: AC-6, AC-22
 Builds: Slint transcript, history, subscribe; INV-4, INV-7
 Blocked by: 15, 07
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 63228c0 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
