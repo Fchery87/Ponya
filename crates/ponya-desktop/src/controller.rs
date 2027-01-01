@@ -37,6 +37,25 @@ fn format_time(at_ms: i64) -> String {
     let seconds = (at_ms / 1000).rem_euclid(86_400);
     format!("{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60)
 }
+fn format_age(at_ms: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let seconds = (now - at_ms) / 1000;
+    if seconds < 0 {
+        "just now".into()
+    } else if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3600)
+    } else {
+        format!("{}d", seconds / 86_400)
+    }
+}
+
 fn format_tokens(tokens: Option<i64>, partial: bool) -> String {
     match tokens {
         Some(value) => format!(
@@ -52,12 +71,12 @@ fn format_cost(metrics: &TaskMetrics) -> String {
         (&metrics.cost, &metrics.currency, &metrics.cost_basis)
     {
         format!(
-            "{value} {unit} {} · {}",
+            "{value} {unit} {}{}",
             basis.as_str(),
             if metrics.cost_partial {
-                "partial"
+                " · partial"
             } else {
-                "reported"
+                ""
             }
         )
     } else if metrics.cost.is_none() && metrics.cost_partial {
@@ -564,11 +583,16 @@ impl Controller {
                         .map(|s| s.label().to_owned())
                         .unwrap_or_else(|| "No activity yet".into())
                 });
+            let identifier = format!("P{:02} · ", task.id.get());
+            let note = format!("{identifier}{note}");
             let age = match task.state {
                 Some(TurnState::Running)
                 | Some(TurnState::WaitingOnYou)
-                | Some(TurnState::Stopping) => "now",
-                _ => "done",
+                | Some(TurnState::Stopping) => "now".to_owned(),
+                _ => task
+                    .last_live_at
+                    .map(format_age)
+                    .unwrap_or_else(|| "—".into()),
             };
             sessions.push(SessionRow {
                 id: task.id.get() as i32,
@@ -1311,6 +1335,159 @@ mod tests {
         state_wait_completed(&mut controller);
         assert!(matches!(controller.stop(), Err(Error::Inactive)));
         assert!(controller.view().notice.contains("already inactive"));
+    }
+
+    fn seed_monitor_task(
+        temp: &Temp,
+        project: ProjectId,
+        dir: &std::path::Path,
+        title: &str,
+        state: &str,
+        tokens: Option<&str>,
+        cost: Option<&str>,
+        evidence: &str,
+    ) -> TaskId {
+        let conn = Connection::open(temp.root.join("state/history.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, dir, preset_id, next_seq, created_at) VALUES (?1, ?2, ?3, 'opencode', 3, 1)",
+            rusqlite::params![project.get(), title, dir.to_string_lossy()],
+        ).unwrap();
+        let task = TaskId::new(conn.last_insert_rowid()).unwrap();
+        conn.execute(
+            "INSERT INTO bindings (task_id, adapter, transport, executable, args_json, version, session_id, session_key) VALUES (?1, 'opencode', 'acp', '/bin/true', '[]', 'demo', ?2, ?3)",
+            rusqlite::params![task.get(), format!("sess-{task}"), format!("opencode:sess-{task}")],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO turns (task_id, number, submission, state, started_at, last_live_at, ended_at, elapsed_ms, partial, current, final_text, evidence_json, delivery) VALUES (?1, 1, ?2, ?3, 1000, 2000, 2000, 1000, 0, ?4, 'Final response', ?5, 'sent')",
+            rusqlite::params![task.get(), uuid::Uuid::from_u128(70_000 + task.get() as u128).to_string(), state, if state == "running" { "Reading totals.rs" } else { "Turn finished" }, evidence],
+        ).unwrap();
+        let turn = conn
+            .query_row(
+                "SELECT id FROM turns WHERE task_id = ?1",
+                [task.get()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        conn.execute("INSERT INTO events (task_id, seq, turn_id, at, source, kind, text, truncated) VALUES (?1, 1, ?2, 1000, 'user', 'prompt', 'question', 0)", rusqlite::params![task.get(), turn]).unwrap();
+        conn.execute("INSERT INTO events (task_id, seq, turn_id, at, source, kind, text, truncated) VALUES (?1, 2, ?2, 2000, 'acp', 'output', 'Final response', 0)", rusqlite::params![task.get(), turn]).unwrap();
+        if let Some(tokens) = tokens {
+            conn.execute("INSERT INTO usage (task_id, scope, scope_id, metric, unit, basis, source, amount, observed_seq, partial) VALUES (?1, 'turn', ?2, 'tokens', 'tokens', 'reported', 'acp', ?3, 1, 0)", rusqlite::params![task.get(), turn.to_string(), tokens]).unwrap();
+        }
+        if let Some(cost) = cost {
+            conn.execute("INSERT INTO usage (task_id, scope, scope_id, metric, unit, basis, source, amount, observed_seq, partial) VALUES (?1, 'turn', ?2, 'cost', 'USD', 'reported', 'acp', ?3, 1, 0)", rusqlite::params![task.get(), turn.to_string(), cost]).unwrap();
+        }
+        task
+    }
+
+    #[test]
+    fn overview_rail_and_detail_distinguish_ids_projects_usage_zero_and_denials_without_calls() {
+        let (temp, core) = setup(None);
+        let mut controller = Controller::new(core).unwrap();
+        let store_id = controller
+            .projects
+            .iter()
+            .find(|p| p.name == "Store")
+            .unwrap()
+            .id;
+        let notes_id = controller
+            .projects
+            .iter()
+            .find(|p| p.name == "Notes")
+            .unwrap()
+            .id;
+        let store_dir = std::fs::canonicalize(temp.root.join("store")).unwrap();
+        let notes_dir = std::fs::canonicalize(temp.root.join("notes")).unwrap();
+        let denial = r#"[{"denial":{"tool":"shell","reason":"policy"}},{"agent_claim":{"text":"Final response"}},{"unverified":null}]"#;
+        let a = seed_monitor_task(
+            &temp,
+            store_id,
+            &store_dir,
+            "Same title",
+            "completed",
+            Some("860"),
+            Some("0.00"),
+            denial,
+        );
+        let b = seed_monitor_task(
+            &temp,
+            store_id,
+            &store_dir,
+            "Same title",
+            "running",
+            None,
+            None,
+            "[]",
+        );
+        let c = seed_monitor_task(
+            &temp,
+            notes_id,
+            &notes_dir,
+            "Other project goal",
+            "completed",
+            Some("0"),
+            None,
+            r#"[{"unverified":null}]"#,
+        );
+        let view = controller.view();
+        let same: Vec<_> = view
+            .sessions
+            .iter()
+            .filter(|s| s.title == "Same title")
+            .collect();
+        assert_eq!(same.len(), 2, "duplicate titles stay separate rows");
+        assert!(same
+            .iter()
+            .any(|s| s.note.contains(&format!("P{:02}", a.get()))));
+        assert!(same
+            .iter()
+            .any(|s| s.note.contains(&format!("P{:02}", b.get()))));
+        assert!(same.iter().any(|s| s.note.contains("Permission denied")));
+        assert!(view.overview.contains("1 running") && view.overview.contains("need attention"));
+
+        controller.select_session(a.get() as i32);
+        let detail = controller.view();
+        assert_eq!(detail.state_label, "Turn finished");
+        assert_eq!(detail.project, "Store");
+        assert_eq!(detail.path, store_dir.display().to_string());
+        assert!(detail.notice.contains("Permission denied"));
+        assert!(detail.usage_tokens.contains("860 tokens") && detail.usage_tokens.contains("1s"));
+        assert_eq!(
+            detail.usage_cost, "0 USD reported",
+            "reported zero must not be shown as unavailable"
+        );
+        assert!(detail
+            .messages
+            .iter()
+            .any(|m| m.kind == "agent" && m.text == "Final response"));
+        assert_eq!(detail.selected_id, a.get() as i32);
+
+        controller.select_session(b.get() as i32);
+        let running = controller.view();
+        assert_eq!(running.state_label, "Running");
+        assert!(running.can_stop);
+        assert_eq!(running.usage_tokens, "Usage unavailable · 1s");
+        assert_eq!(running.usage_cost, "Cost unavailable");
+
+        controller.select_session(c.get() as i32);
+        let zero = controller.view();
+        assert_eq!(zero.project, "Notes");
+        assert!(zero.usage_tokens.contains("0 tokens"));
+        assert_eq!(zero.usage_cost, "Cost unavailable");
+
+        controller.filter_changed("Store".into());
+        let filtered = controller.view();
+        assert!(filtered
+            .sessions
+            .iter()
+            .all(|s| s.title != "Other project goal"));
+        assert!(filtered.sessions.iter().any(|s| s.title == "Same title"));
+        controller.filter_changed(String::new());
+        assert!(controller
+            .view()
+            .sessions
+            .iter()
+            .any(|s| s.title == "Other project goal"));
+        assert_eq!(controller.core.overview_sync(None).unwrap().tasks.len(), 3);
     }
 
     #[test]
