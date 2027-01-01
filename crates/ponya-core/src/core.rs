@@ -209,7 +209,7 @@ impl Core {
             .read(|conn| {
                 Ok((
                     conflicts_for_dir(conn, &dir, None)?,
-                    existing_task(conn, project_id, &preset_id.as_ref().to_string(), &dir)?,
+                    existing_task(conn, project_id, preset_id.as_str(), &dir)?,
                 ))
             })?
             .0;
@@ -566,9 +566,9 @@ pub(crate) fn fetch_binding(conn: &Connection, task: TaskId) -> Result<Option<Bi
                 adapter, transport, executable: PathBuf::from(executable),
                 args: crate::model::decode_args(&args_json).unwrap_or_default(),
                 version: row.get(5)?,
-                account: account.map(|v| crate::model::Key::parse(v)).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                session_id: session_id.map(|v| crate::model::OpaqueId::new(v)).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                session_key: session_key.map(|v| crate::model::OpaqueId::new(v)).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                account: account.map(crate::model::Key::parse).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                session_id: session_id.map(crate::model::OpaqueId::new).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                session_key: session_key.map(crate::model::OpaqueId::new).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,
             })
         },
     ).optional()
