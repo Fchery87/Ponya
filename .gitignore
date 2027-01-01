@@ -1,20 +1,51 @@
-# Cargo and local tooling
+# Rust builds and profiling. Track Cargo.lock for reproducible app builds.
 target/
-.cargo/credentials*
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Local dependencies and generated output
 node_modules/
 dist/
 .cache/
 
-# Local secrets and runtime state
+# Local configuration and credentials
 .env
 .env.*
 !.env.example
+.envrc
+.direnv/
+.cargo/credentials
+.cargo/credentials.toml
+.cargo/credentials.*
+.netrc
+.secrets/
+credentials.json
+auth.json
+secrets.json
+id_rsa
+id_ed25519
 *.pem
 *.key
 *.p12
 *.pfx
-*.sqlite*
+
+# Ponya history, SQLite journals and runtime diagnostics
+.ponya/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 *.db
 *.db-*
 *.log
-.ponya/
+logs/
+
+# Machine-specific editor and OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
