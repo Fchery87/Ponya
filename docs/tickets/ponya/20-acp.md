@@ -7,7 +7,7 @@ Covers: AC-6, AC-13, AC-17, AC-22
 Builds: ACP adapter, probe, connect, deliver, observe, cancel, check; INV-1–7
 Blocked by: 11, 12
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 491c4fe (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
