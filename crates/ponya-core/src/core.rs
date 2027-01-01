@@ -2,15 +2,16 @@
 //! Dispatch, streaming, control, usage and retention extend this same handle
 //! in later tickets.
 
-use crate::adapter::{Adapter, AgentHandle};
+use crate::adapter::{Adapter, AgentHandle, ConnectTarget};
 use crate::api::{BoxFuture, CoreApi, CoreEvent, Error, Subscription, Target};
 use crate::model::{
-    AppliedHistoryChange, Binding, Capabilities, Conflict, EffectiveSelection, Event, Evidence,
-    HistoryChange, HistoryPage, HistoryPreview, ModelOption, PreparedLaunch, Preset, PresetList,
-    Project, ProjectId, Request, RequestKind, Retention, Selection, SendReceipt, Task, TaskDetail,
-    TaskId, TaskSummary, Turn, TurnId, TurnState, Usage, UsageKey, WorkspaceOverview,
+    AppliedHistoryChange, Binding, Capabilities, Conflict, Delivery, EffectiveSelection, Event,
+    Evidence, HistoryChange, HistoryPage, HistoryPreview, ModelOption, PreparedLaunch, Preset,
+    PresetList, Project, ProjectId, Request, RequestKind, Retention, Selection, SendReceipt, Task,
+    TaskDetail, TaskId, TaskSummary, Turn, TurnId, TurnState, Usage, UsageKey, WorkspaceOverview,
 };
 use crate::presets::{default_presets, resolve_executable, validate_trusted_preset};
+use crate::sanitize::{sanitize_event, sanitize_summary};
 use crate::store::{Revision, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap};
@@ -57,6 +58,8 @@ pub(crate) struct CoreInner {
     pub(crate) presets: HashMap<String, Preset>,
     pub(crate) adapters: HashMap<String, Arc<dyn Adapter>>,
     pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) handles: Mutex<HashMap<(TaskId, TurnId), Arc<dyn AgentHandle>>>,
+    pub(crate) submissions: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
 }
 
 #[derive(Clone)]
@@ -98,6 +101,8 @@ impl Core {
                 presets: preset_map,
                 adapters: adapter_map,
                 clock,
+                handles: Mutex::new(HashMap::new()),
+                submissions: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -367,10 +372,252 @@ impl Core {
         Ok(project)
     }
 
-    /// Ticket 05 does not open a provider turn yet; later tickets replace this
-    /// placeholder with dispatch, streaming and control.
-    pub fn _not_yet_dispatch(&self) -> Result<(), Error> {
-        Err(Error::Store("dispatch is introduced in ticket 06".into()))
+    pub fn receipt_sync(&self, submission: Uuid) -> Result<SendReceipt, Error> {
+        let store = self.lock_store()?;
+        store.read(|conn| {
+            let row: Option<(i64, i64, String, String)> = conn
+                .query_row(
+                    "SELECT t.task_id, t.id, t.delivery, k.dir FROM turns t JOIN tasks k ON k.id = t.task_id WHERE t.submission = ?1",
+                    params![submission.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+                .map_err(project_error)?;
+            let Some((task_raw, turn_raw, delivery, dir)) = row else { return Err(Error::Missing) };
+            let task_id = TaskId::new(task_raw).map_err(|_| Error::Store("invalid task id".into()))?;
+            let turn_id = TurnId::new(turn_raw).map_err(|_| Error::Store("invalid turn id".into()))?;
+            let delivery = Delivery::parse(&delivery).map_err(|_| Error::Store("invalid delivery state".into()))?;
+            let conflicts = conflicts_for_dir(conn, Path::new(&dir), Some(task_id))?;
+            Ok(SendReceipt { submission, task_id, turn_id, delivery, conflicts })
+        }).map(|(receipt, _)| receipt)
+    }
+
+    pub fn send_sync(
+        &self,
+        submission: Uuid,
+        target: Target,
+        selection: Selection,
+        prompt: String,
+    ) -> Result<SendReceipt, Error> {
+        if prompt.trim().is_empty() {
+            return Err(Error::Invalid("Enter a message to send.".into()));
+        }
+        let submission_lock = {
+            let mut locks = self
+                .inner
+                .submissions
+                .lock()
+                .map_err(|_| Error::Store("submission lock poisoned".into()))?;
+            locks
+                .entry(submission)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _submission_guard = submission_lock
+            .lock()
+            .map_err(|_| Error::Store("submission lock poisoned".into()))?;
+        match self.receipt_sync(submission) {
+            Ok(receipt) => return Ok(receipt),
+            Err(Error::Missing) => {}
+            Err(error) => return Err(error),
+        }
+        let now = self.now_ms();
+        let sanitized_prompt = sanitize_event(&prompt);
+        if sanitized_prompt.text.trim().is_empty() {
+            return Err(Error::Invalid("Enter a message to send.".into()));
+        }
+        enum Kind {
+            New {
+                project: ProjectId,
+                title: Option<String>,
+            },
+            Resume {
+                task: TaskId,
+                binding: Binding,
+            },
+        }
+        let (kind, prepared) = match target {
+            Target::New {
+                project,
+                preset,
+                dir,
+                title,
+            } => {
+                let prepared = self.prepare_sync(
+                    Target::New {
+                        project,
+                        preset,
+                        dir,
+                        title: None,
+                    },
+                    selection.clone(),
+                )?;
+                (Kind::New { project, title }, prepared)
+            }
+            Target::Resume { task, previous } => {
+                let prepared =
+                    self.prepare_sync(Target::Resume { task, previous }, selection.clone())?;
+                let binding = {
+                    let store = self.lock_store()?;
+                    store
+                        .read(|conn| fetch_binding(conn, task))?
+                        .0
+                        .ok_or_else(|| {
+                            Error::ResumeUnavailable("no session binding exists".into())
+                        })?
+                };
+                (Kind::Resume { task, binding }, prepared)
+            }
+        };
+        let preset = self.preset(prepared.preset.as_str())?;
+        let adapter = self.adapter(preset.adapter.as_str())?;
+        let connect_target = match &kind {
+            Kind::New { .. } => ConnectTarget::New {
+                preset: preset.clone(),
+                dir: prepared.dir.clone(),
+            },
+            Kind::Resume { binding, .. } => ConnectTarget::Resume {
+                preset: preset.clone(),
+                dir: prepared.dir.clone(),
+                binding: binding.clone(),
+            },
+        };
+        let connected = adapter.connect(connect_target, &selection, &prepared.capabilities)?;
+        if let Kind::Resume { binding, .. } = &kind {
+            if connected.binding.session_id != binding.session_id
+                || connected.binding.session_key != binding.session_key
+                || connected.binding.adapter != binding.adapter
+                || connected.binding.transport != binding.transport
+            {
+                connected.handle.close();
+                return Err(Error::ResumeUnavailable(
+                    "the connected session did not match the recorded binding".into(),
+                ));
+            }
+        }
+        if connected.binding.session_id.is_some() != connected.binding.session_key.is_some() {
+            connected.handle.close();
+            return Err(Error::SetupFailed(
+                "the adapter returned an incomplete session identity".into(),
+            ));
+        }
+        let title = derive_title(
+            match &kind {
+                Kind::New { title, .. } => title.as_deref(),
+                _ => None,
+            },
+            &sanitized_prompt.text,
+        );
+        let policy = policy_label(&prepared.capabilities);
+        let commit_result = (|| -> Result<(TaskId, TurnId, Turn, Vec<Conflict>), Error> {
+            let mut store = self.lock_store()?;
+            let (_, revision) = store.read(|_| Ok(()))?;
+            store.commit(revision, |tx| {
+                let (task_id, existing_binding) = match &kind {
+                    Kind::New { project, .. } => {
+                        let unknown = conflicts_for_dir(tx, &prepared.dir, None)?;
+                        if !unknown.is_empty() { /* warnings never block dispatch */ }
+                        tx.execute(
+                            "INSERT INTO tasks (project_id, title, dir, preset_id, next_seq, omitted_through, created_at) VALUES (?1, ?2, ?3, ?4, 1, 0, ?5)",
+                            params![project.get(), title, prepared.dir.to_string_lossy(), prepared.preset.as_str(), now],
+                        ).map_err(project_error)?;
+                        let task_id = TaskId::new(tx.last_insert_rowid()).map_err(|_| Error::Store("invalid task id".into()))?;
+                        insert_binding(tx, task_id, &connected.binding)?;
+                        (task_id, None)
+                    }
+                    Kind::Resume { task, binding } => {
+                        let existing = fetch_binding(tx, *task)?;
+                        if existing.is_none() { return Err(Error::ResumeUnavailable("no session binding exists".into())); }
+                        if existing.as_ref() != Some(binding) {
+                            return Err(Error::ResumeUnavailable("the recorded session binding changed before dispatch".into()));
+                        }
+                        (*task, Some(binding.clone()))
+                    }
+                };
+                let _ = existing_binding;
+                let turn_id = insert_turn_and_prompt(
+                    tx, task_id, submission, &prepared, &policy, &sanitized_prompt, &prompt, now,
+                )?;
+                let conflicts = conflicts_for_dir(tx, &prepared.dir, Some(task_id))?;
+                let turn = fetch_turn(tx, turn_id)?;
+                Ok((task_id, turn_id, turn, conflicts))
+            }).map(|(value, _)| value)
+        })();
+        let (task_id, turn_id, turn, conflicts) = match commit_result {
+            Ok(value) => value,
+            Err(error) => {
+                connected.handle.close();
+                return Err(error);
+            }
+        };
+        // The single delivery permission is consumed here, after durable commit.
+        let delivery_result = adapter.deliver(&connected.handle, &turn, &prompt);
+        let delivery = match delivery_result {
+            Ok(value) => value,
+            Err(_) => Delivery::DefinitelyFailed,
+        };
+        match delivery {
+            Delivery::Sent => {
+                let mut store = self.lock_store()?;
+                let (_, revision) = store.read(|_| Ok(()))?;
+                store.commit(revision, |tx| {
+                    tx.execute(
+                        "UPDATE turns SET delivery = 'sent' WHERE id = ?1",
+                        params![turn_id.get()],
+                    )
+                    .map_err(project_error)?;
+                    Ok(())
+                })?;
+                self.inner
+                    .handles
+                    .lock()
+                    .map_err(|_| Error::Store("handle map poisoned".into()))?
+                    .insert((task_id, turn_id), connected.handle);
+            }
+            Delivery::DefinitelyFailed | Delivery::Uncertain => {
+                connected.handle.close();
+                self.record_dispatch_failure(task_id, turn_id, delivery, now)?;
+            }
+        }
+        Ok(SendReceipt {
+            submission,
+            task_id,
+            turn_id,
+            delivery,
+            conflicts,
+        })
+    }
+
+    fn record_dispatch_failure(
+        &self,
+        task_id: TaskId,
+        turn_id: TurnId,
+        delivery: Delivery,
+        now: i64,
+    ) -> Result<(), Error> {
+        let mut store = self.lock_store()?;
+        let (_, revision) = store.read(|_| Ok(()))?;
+        store.commit(revision, |tx| {
+            let text = if delivery == Delivery::DefinitelyFailed {
+                "The agent did not accept the instruction."
+            } else {
+                "Delivery is uncertain. The agent may still act on this instruction; check status before sending again."
+            };
+            if delivery == Delivery::DefinitelyFailed {
+                tx.execute(
+                    "UPDATE turns SET delivery = ?1, state = 'failed', ended_at = ?2, elapsed_ms = CASE WHEN ?2 > started_at THEN ?2 - started_at ELSE 0 END, partial = 0, failure = ?3 WHERE id = ?4",
+                    params![delivery.as_str(), now, text, turn_id.get()],
+                ).map_err(project_error)?;
+            } else {
+                tx.execute(
+                    "UPDATE turns SET delivery = ?1, state = 'unknown', partial = 1, elapsed_ms = CASE WHEN last_live_at > started_at THEN last_live_at - started_at ELSE 0 END WHERE id = ?2",
+                    params![delivery.as_str(), turn_id.get()],
+                ).map_err(project_error)?;
+            }
+            append_event_tx(tx, task_id, turn_id, now, "core", "diagnostic", text, false)?;
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 
@@ -742,6 +989,132 @@ pub(crate) fn fetch_usage(conn: &Connection, task: TaskId) -> Result<Vec<Usage>,
     rows.collect::<Result<Vec<_>, _>>().map_err(project_error)
 }
 
+pub(crate) fn derive_title(explicit: Option<&str>, prompt: &str) -> String {
+    let raw = explicit.unwrap_or_else(|| prompt.lines().next().unwrap_or(""));
+    let sanitized = sanitize_summary(raw);
+    let line = sanitized.text.lines().next().unwrap_or("").trim();
+    let title: String = line.chars().take(80).collect();
+    if title.is_empty() {
+        "New chat".into()
+    } else {
+        title
+    }
+}
+
+pub(crate) fn policy_label(capabilities: &Capabilities) -> String {
+    let warning = "CLI permissions are unverified; automatic actions may be possible";
+    match (&capabilities.policy.mode, capabilities.policy.verified) {
+        (Some(mode), true) => mode.clone(),
+        (Some(mode), false) => format!("{mode} (unverified; {warning})"),
+        (None, _) => format!("unknown; {warning}"),
+    }
+}
+
+fn insert_binding(conn: &Connection, task_id: TaskId, binding: &Binding) -> Result<(), Error> {
+    if binding.session_id.is_some() != binding.session_key.is_some() {
+        return Err(Error::SetupFailed(
+            "session id and canonical key must be assigned together".into(),
+        ));
+    }
+    conn.execute(
+        "INSERT INTO bindings (task_id, adapter, transport, executable, args_json, version, account, session_id, session_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            task_id.get(), binding.adapter.as_str(), binding.transport.as_str(),
+            binding.executable.to_string_lossy(), crate::model::encode_args(&binding.args),
+            binding.version, binding.account.as_ref().map(crate::model::Key::as_str),
+            binding.session_id.as_ref().map(crate::model::OpaqueId::as_str),
+            binding.session_key.as_ref().map(crate::model::OpaqueId::as_str),
+        ],
+    ).map_err(project_error)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_turn_and_prompt(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: TaskId,
+    submission: Uuid,
+    prepared: &PreparedLaunch,
+    policy: &str,
+    sanitized_prompt: &crate::sanitize::Sanitized,
+    raw_prompt: &str,
+    now: i64,
+) -> Result<TurnId, Error> {
+    let number: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM turns WHERE task_id = ?1",
+            params![task_id.get()],
+            |row| row.get(0),
+        )
+        .map_err(project_error)?;
+    let _ = raw_prompt;
+    tx.execute(
+        "INSERT INTO turns (task_id, number, submission, state, started_at, last_live_at, elapsed_ms, partial, model, effort, policy, evidence_json, delivery) VALUES (?1, ?2, ?3, 'running', ?4, ?4, 0, 0, ?5, ?6, ?7, '[]', 'uncertain')",
+        params![task_id.get(), number, submission.to_string(), now, prepared.selection.model.as_ref().map(crate::model::Key::as_str), prepared.selection.effort.as_ref().map(crate::model::Key::as_str), policy],
+    ).map_err(project_error)?;
+    let turn_id =
+        TurnId::new(tx.last_insert_rowid()).map_err(|_| Error::Store("invalid turn id".into()))?;
+    append_event_tx(
+        tx,
+        task_id,
+        turn_id,
+        now,
+        "user",
+        "prompt",
+        &sanitized_prompt.text,
+        sanitized_prompt.truncated,
+    )?;
+    Ok(turn_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_event_tx(
+    conn: &Connection,
+    task_id: TaskId,
+    turn_id: TurnId,
+    at: i64,
+    source: &str,
+    kind: &str,
+    text: &str,
+    truncated: bool,
+) -> Result<i64, Error> {
+    let seq: i64 = conn
+        .query_row(
+            "SELECT next_seq FROM tasks WHERE id = ?1",
+            params![task_id.get()],
+            |row| row.get(0),
+        )
+        .map_err(project_error)?;
+    conn.execute(
+        "INSERT INTO events (task_id, seq, turn_id, at, source, kind, text, truncated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![task_id.get(), seq, turn_id.get(), at, source, kind, text, if truncated { 1 } else { 0 }],
+    ).map_err(project_error)?;
+    conn.execute(
+        "UPDATE tasks SET next_seq = ?1 WHERE id = ?2",
+        params![seq + 1, task_id.get()],
+    )
+    .map_err(project_error)?;
+    Ok(seq)
+}
+
+pub(crate) fn fetch_turn(conn: &Connection, turn_id: TurnId) -> Result<Turn, Error> {
+    let task_raw: i64 = conn
+        .query_row(
+            "SELECT task_id FROM turns WHERE id = ?1",
+            params![turn_id.get()],
+            |row| row.get(0),
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Error::Missing,
+            other => project_error(other),
+        })?;
+    let task_id = TaskId::new(task_raw).map_err(|_| Error::Store("invalid task id".into()))?;
+    fetch_turns(conn, task_id)?
+        .into_iter()
+        .find(|turn| turn.id == turn_id)
+        .ok_or(Error::Missing)
+}
+
 fn unavailable<T: Send + 'static>() -> BoxFuture<'static, Result<T, Error>> {
     Box::pin(std::future::ready(Err(Error::Store(
         "this core operation is not available in this slice".into(),
@@ -778,15 +1151,15 @@ impl CoreApi for Core {
     }
     fn send(
         &self,
-        _submission: Uuid,
-        _target: Target,
-        _selection: Selection,
-        _prompt: String,
+        submission: Uuid,
+        target: Target,
+        selection: Selection,
+        prompt: String,
     ) -> BoxFuture<'_, Result<SendReceipt, Error>> {
-        unavailable()
+        Box::pin(async move { self.send_sync(submission, target, selection, prompt) })
     }
-    fn receipt(&self, _submission: Uuid) -> BoxFuture<'_, Result<SendReceipt, Error>> {
-        unavailable()
+    fn receipt(&self, submission: Uuid) -> BoxFuture<'_, Result<SendReceipt, Error>> {
+        Box::pin(async move { self.receipt_sync(submission) })
     }
     fn overview(
         &self,

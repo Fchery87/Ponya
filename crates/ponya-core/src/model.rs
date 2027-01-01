@@ -367,6 +367,24 @@ pub enum Delivery {
     Uncertain,
 }
 
+impl Delivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::DefinitelyFailed => "definitely_failed",
+            Self::Uncertain => "uncertain",
+        }
+    }
+    pub fn parse(value: &str) -> Result<Self, ModelError> {
+        match value {
+            "sent" => Ok(Self::Sent),
+            "definitely_failed" => Ok(Self::DefinitelyFailed),
+            "uncertain" => Ok(Self::Uncertain),
+            _ => Err(ModelError::InvalidField("delivery")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {

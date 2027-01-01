@@ -9,9 +9,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const MIGRATION_1: &str = include_str!("../migrations/001_init.sql");
 pub const MIGRATION_2: &str = include_str!("../migrations/002_revision.sql");
+pub const MIGRATION_3: &str = include_str!("../migrations/003_delivery.sql");
 
 const O_NOFOLLOW: i32 = 0o400000;
 const LOCK_EX: i32 = 2;
@@ -347,7 +348,7 @@ pub fn migrate(conn: &mut Connection) -> Result<(), Error> {
             "history was created by a newer Ponya (schema {version}); update Ponya before opening it"
         )));
     }
-    let migrations: [(i64, &str); 2] = [(1, MIGRATION_1), (2, MIGRATION_2)];
+    let migrations: [(i64, &str); 3] = [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3)];
     for (target, sql) in migrations {
         if version >= target {
             continue;
