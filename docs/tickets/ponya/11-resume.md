@@ -7,7 +7,7 @@ Covers: AC-7, AC-8, AC-16, AC-24
 Builds: Target::Resume, prepare, send; INV-1–5
 Blocked by: 10
 Size: medium
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at 03a833d (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
