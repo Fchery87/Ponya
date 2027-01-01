@@ -7,7 +7,7 @@ Covers: AC-30
 Builds: Slint privacy controls, preview_history, confirm_history; INV-7–8
 Blocked by: 13, 16
 Size: small
-Check: <!-- record exit code and commit after verification -->
+Check: exit 0 at bc0ad99 (`cargo fmt --all -- --check && cargo check --locked --workspace --all-targets && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo build --locked --workspace && cargo test --locked --workspace`)
 
 ## Goal
 
