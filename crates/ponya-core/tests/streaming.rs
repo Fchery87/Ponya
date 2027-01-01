@@ -1,0 +1,507 @@
+//! Ticket 07: ordered observation streaming, cursor history and subscriptions.
+
+use ponya_core::adapter::{
+    Adapter, AgentHandle, CheckResult, ConnectResult, ConnectTarget, ControlResult, Observation,
+};
+use ponya_core::api::{CoreEvent, Error, Target};
+use ponya_core::model::*;
+use ponya_core::sanitize::MAX_EVENT_BYTES;
+use ponya_core::{Core, ManualClock};
+use rusqlite::Connection;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+struct Temp {
+    root: PathBuf,
+    state: PathBuf,
+}
+impl Temp {
+    fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("ponya-stream-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let state = root.join("state");
+        Self { root, state }
+    }
+    fn dir(&self) -> PathBuf {
+        let p = self.root.join("work");
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct ReceiverIter(mpsc::Receiver<Observation>);
+impl Iterator for ReceiverIter {
+    type Item = Observation;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.recv().ok()
+    }
+}
+struct Handle {
+    receiver: Mutex<Option<mpsc::Receiver<Observation>>>,
+    closed: AtomicUsize,
+}
+impl AgentHandle for Handle {
+    fn deliver(&self, _turn: &Turn, _prompt: &str) -> Result<Delivery, Error> {
+        Ok(Delivery::Sent)
+    }
+    fn observations(&self) -> Box<dyn Iterator<Item = Observation> + Send> {
+        match self.receiver.lock().unwrap().take() {
+            Some(rx) => Box::new(ReceiverIter(rx)),
+            None => Box::new(std::iter::empty()),
+        }
+    }
+    fn cancel(&self, _turn_id: TurnId) -> ControlResult {
+        ControlResult::Requested
+    }
+    fn close(&self) {
+        self.closed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+struct Scripted {
+    queue: Mutex<VecDeque<mpsc::Receiver<Observation>>>,
+    connects: AtomicUsize,
+    delivered: AtomicUsize,
+}
+impl Scripted {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            connects: AtomicUsize::new(0),
+            delivered: AtomicUsize::new(0),
+        })
+    }
+    fn add_stream(&self) -> mpsc::Sender<Observation> {
+        let (tx, rx) = mpsc::channel();
+        self.queue.lock().unwrap().push_back(rx);
+        tx
+    }
+    fn capabilities(&self) -> Capabilities {
+        let k = |s| Key::parse(s).unwrap();
+        Capabilities {
+            adapter: k("fake"),
+            transport: Transport::Acp,
+            models: vec![ModelOption {
+                id: k("m1"),
+                label: "One".into(),
+                default_effort: None,
+                efforts: vec![],
+            }],
+            default_model: Some(k("m1")),
+            efforts: vec![],
+            policy: PolicyInfo::unknown(),
+            supports_resume: true,
+            existing_session_only: true,
+            supports_usage: true,
+            supports_usage_cost: false,
+        }
+    }
+}
+impl Adapter for Scripted {
+    fn key(&self) -> &str {
+        "fake"
+    }
+    fn probe(
+        &self,
+        _preset: &Preset,
+        _dir: &Path,
+        _binding: Option<&Binding>,
+    ) -> Result<Capabilities, Error> {
+        Ok(self.capabilities())
+    }
+    fn connect(
+        &self,
+        target: ConnectTarget,
+        _selection: &Selection,
+        _caps: &Capabilities,
+    ) -> Result<ConnectResult, Error> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        let rx = self
+            .queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| Error::SetupFailed("no scripted stream queued".into()))?;
+        let n = self.connects.load(Ordering::SeqCst);
+        let binding = Binding {
+            task_id: target.binding().map(|b| b.task_id).unwrap_or(TaskId(1)),
+            adapter: Key::parse("fake").unwrap(),
+            transport: Transport::Acp,
+            executable: target.preset().executable.clone(),
+            args: target.preset().args.clone(),
+            version: "test".into(),
+            account: None,
+            session_id: Some(OpaqueId::new(format!("session-{n}")).unwrap()),
+            session_key: Some(OpaqueId::new(format!("fake:session-{n}")).unwrap()),
+        };
+        Ok(ConnectResult {
+            handle: Arc::new(Handle {
+                receiver: Mutex::new(Some(rx)),
+                closed: AtomicUsize::new(0),
+            }),
+            binding,
+        })
+    }
+    fn deliver(
+        &self,
+        handle: &Arc<dyn AgentHandle>,
+        turn: &Turn,
+        prompt: &str,
+    ) -> Result<Delivery, Error> {
+        self.delivered.fetch_add(1, Ordering::SeqCst);
+        handle.deliver(turn, prompt)
+    }
+    fn observe(
+        &self,
+        handle: Arc<dyn AgentHandle>,
+    ) -> Box<dyn Iterator<Item = Observation> + Send> {
+        handle.observations()
+    }
+    fn cancel(&self, handle: &Arc<dyn AgentHandle>, turn: &Turn) -> ControlResult {
+        handle.cancel(turn.id)
+    }
+    fn check(&self, _preset: &Preset, _binding: &Binding, _turn: &Turn) -> CheckResult {
+        CheckResult::Inconclusive
+    }
+}
+
+fn preset() -> Preset {
+    Preset {
+        id: Key::parse("fake").unwrap(),
+        name: "Fake".into(),
+        adapter: Key::parse("fake").unwrap(),
+        transport: Transport::Acp,
+        executable: "/bin/true".into(),
+        args: vec![],
+        model: None,
+        effort: None,
+    }
+}
+fn setup() -> (Temp, Core, Arc<Scripted>, ProjectId) {
+    let temp = Temp::new();
+    let adapter = Scripted::new();
+    let core = Core::open_with_registry(
+        &temp.state,
+        vec![preset()],
+        vec![adapter.clone() as Arc<dyn Adapter>],
+        Arc::new(ManualClock::new(10_000)),
+    )
+    .unwrap();
+    let project = core
+        .save_project_sync(None, "Store".into(), temp.dir())
+        .unwrap();
+    (temp, core, adapter, project.id)
+}
+fn send(core: &Core, project: ProjectId, prompt: &str, seed: u128) -> SendReceipt {
+    core.send_sync(
+        Uuid::from_u128(seed),
+        Target::New {
+            project,
+            preset: Key::parse("fake").unwrap(),
+            dir: None,
+            title: None,
+        },
+        Selection::default(),
+        prompt.into(),
+    )
+    .unwrap()
+}
+fn wait_events(core: &Core, task: TaskId, count: usize) -> Vec<Event> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let events = core.history_sync(task, 0, 500).unwrap().events;
+        if events.len() >= count {
+            return events;
+        }
+        if Instant::now() > deadline {
+            panic!("timed out waiting for {count} events; saw {}", events.len());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+#[test]
+fn two_streams_keep_order_and_stay_isolated_when_one_closes() {
+    let (temp, core, adapter, project) = setup();
+    let tx1 = adapter.add_stream();
+    let tx2 = adapter.add_stream();
+    let first = send(&core, project, "first task", 1);
+    let second = send(&core, project, "second task", 2);
+    tx1.send(Observation::ReplayBoundary).unwrap();
+    tx1.send(Observation::Output {
+        source: Source::Stdout,
+        text: "alpha".into(),
+    })
+    .unwrap();
+    tx1.send(Observation::Output {
+        source: Source::Stderr,
+        text: "warning".into(),
+    })
+    .unwrap();
+    tx1.send(Observation::Tool {
+        name: "Read".into(),
+        text: "src/totals.rs".into(),
+    })
+    .unwrap();
+    tx1.send(Observation::Activity {
+        text: "Checking totals".into(),
+    })
+    .unwrap();
+    tx2.send(Observation::ReplayBoundary).unwrap();
+    tx2.send(Observation::Output {
+        source: Source::Stdout,
+        text: "beta".into(),
+    })
+    .unwrap();
+    let events1 = wait_events(&core, first.task_id, 5);
+    let events2 = wait_events(&core, second.task_id, 2);
+    assert_eq!(
+        events1.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            EventKind::Prompt,
+            EventKind::Output,
+            EventKind::Output,
+            EventKind::Tool,
+            EventKind::State
+        ]
+    );
+    assert_eq!(events1[1].text, "alpha");
+    assert_eq!(events1[2].source, Source::Stderr);
+    assert_eq!(events1[3].text, "Read src/totals.rs");
+    assert_eq!(events1[4].text, "Checking totals");
+    assert!(events1.iter().all(|e| e.task_id == first.task_id));
+    assert_eq!(events2[1].text, "beta");
+    assert!(events2.iter().all(|e| e.task_id == second.task_id));
+    assert!(events1.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    // Closing the first stream does not disturb the second task.
+    drop(tx1);
+    tx2.send(Observation::Output {
+        source: Source::Stdout,
+        text: "still alive".into(),
+    })
+    .unwrap();
+    let events2 = wait_events(&core, second.task_id, 3);
+    assert_eq!(events2[2].text, "still alive");
+    let conn = Connection::open(temp.state.join("history.sqlite")).unwrap();
+    let current: String = conn
+        .query_row(
+            "SELECT current FROM turns WHERE id = ?1",
+            [first.turn_id.get()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(current, "Checking totals");
+}
+
+#[test]
+fn replay_before_the_validated_boundary_is_discarded() {
+    let (_temp, core, adapter, project) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "fresh work", 3);
+    tx.send(Observation::Output {
+        source: Source::Stdout,
+        text: "OLD REPLAY".into(),
+    })
+    .unwrap();
+    tx.send(Observation::Usage(ponya_core::adapter::UsageSample {
+        scope: UsageScope::Turn,
+        scope_id: OpaqueId::new(receipt.turn_id.get().to_string()).unwrap(),
+        metric: Metric::Tokens,
+        unit: Key::parse("tokens").unwrap(),
+        basis: Basis::Reported,
+        source: Key::parse("acp").unwrap(),
+        amount: Decimal::parse("99").unwrap(),
+        observed_seq: 1,
+        partial: false,
+    }))
+    .unwrap();
+    tx.send(Observation::ReplayBoundary).unwrap();
+    tx.send(Observation::Output {
+        source: Source::Stdout,
+        text: "NEW LIVE".into(),
+    })
+    .unwrap();
+    let events = wait_events(&core, receipt.task_id, 2);
+    assert_eq!(events.len(), 2);
+    assert!(!events.iter().any(|e| e.text.contains("OLD REPLAY")));
+    assert_eq!(events[1].text, "NEW LIVE");
+    let conn = Connection::open(_temp.state.join("history.sqlite")).unwrap();
+    let usage_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM usage WHERE task_id = ?1",
+            [receipt.task_id.get()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        usage_count, 0,
+        "replayed usage before the boundary is ignored"
+    );
+}
+
+#[test]
+fn history_pagination_cursors_and_bounds_are_enforced() {
+    let (_temp, core, adapter, project) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "paginate", 4);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    for i in 0..6 {
+        tx.send(Observation::Output {
+            source: Source::Stdout,
+            text: format!("line-{i}"),
+        })
+        .unwrap();
+    }
+    wait_events(&core, receipt.task_id, 7);
+    let page1 = core.history_sync(receipt.task_id, 0, 3).unwrap();
+    assert_eq!(page1.events.len(), 3);
+    assert!(page1.has_more);
+    assert_eq!(page1.next_after, 3);
+    assert_eq!(page1.omitted_through, 0);
+    let page2 = core
+        .history_sync(receipt.task_id, page1.next_after, 3)
+        .unwrap();
+    assert_eq!(
+        page2.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![4, 5, 6]
+    );
+    assert!(page2.has_more);
+    let page3 = core
+        .history_sync(receipt.task_id, page2.next_after, 3)
+        .unwrap();
+    assert_eq!(
+        page3.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![7]
+    );
+    assert!(!page3.has_more);
+    assert_eq!(page3.next_after, 7);
+    assert!(matches!(
+        core.history_sync(receipt.task_id, -1, 10),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        core.history_sync(receipt.task_id, 0, 0),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        core.history_sync(receipt.task_id, 0, 501),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        core.history_sync(TaskId(9999), 0, 10),
+        Err(Error::Missing)
+    ));
+}
+
+#[test]
+fn subscription_catches_up_then_streams_live_events_without_gaps_or_duplicates() {
+    let (_temp, core, adapter, project) = setup();
+    let tx = adapter.add_stream();
+    let receipt = send(&core, project, "subscribe", 5);
+    tx.send(Observation::ReplayBoundary).unwrap();
+    tx.send(Observation::Output {
+        source: Source::Stdout,
+        text: "one".into(),
+    })
+    .unwrap();
+    tx.send(Observation::Output {
+        source: Source::Stdout,
+        text: "two".into(),
+    })
+    .unwrap();
+    wait_events(&core, receipt.task_id, 3);
+    let mut after = BTreeMap::new();
+    after.insert(receipt.task_id, 1);
+    let subscription = core.subscribe_sync(Some(receipt.task_id), after).unwrap();
+    let mut seen: BTreeSet<i64> = BTreeSet::new();
+    // Catch-up events for seq 2 and 3 are already in the receiver.
+    for _ in 0..2 {
+        match subscription
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+        {
+            CoreEvent::Event(event) => assert!(seen.insert(event.seq)),
+            other => panic!("unexpected catch-up {other:?}"),
+        }
+    }
+    assert_eq!(seen.iter().copied().collect::<Vec<_>>(), vec![2, 3]);
+    tx.send(Observation::Output {
+        source: Source::Stdout,
+        text: "three".into(),
+    })
+    .unwrap();
+    loop {
+        match subscription
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+        {
+            CoreEvent::Event(event) => {
+                if seen.insert(event.seq) && event.seq >= 4 {
+                    break;
+                }
+            }
+            CoreEvent::TaskChanged(_) => {}
+            other => panic!("unexpected live item {other:?}"),
+        }
+    }
+    assert_eq!(seen.iter().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
+    assert_eq!(subscription.omitted.get(&receipt.task_id), Some(&0));
+    assert!(matches!(
+        core.subscribe_sync(Some(TaskId(9999)), BTreeMap::new()),
+        Err(Error::Missing)
+    ));
+}
+
+#[test]
+fn malformed_oversized_and_binary_events_are_bounded_while_another_stream_advances() {
+    let (_temp, core, adapter, project) = setup();
+    let bad = adapter.add_stream();
+    let good = adapter.add_stream();
+    let bad_receipt = send(&core, project, "bad stream", 6);
+    let good_receipt = send(&core, project, "good stream", 7);
+    bad.send(Observation::ReplayBoundary).unwrap();
+    bad.send(Observation::Malformed {
+        text: "broken\u{0}frame".into(),
+    })
+    .unwrap();
+    bad.send(Observation::Output {
+        source: Source::Stdout,
+        text: "z".repeat(MAX_EVENT_BYTES + 200),
+    })
+    .unwrap();
+    good.send(Observation::ReplayBoundary).unwrap();
+    good.send(Observation::Output {
+        source: Source::Stdout,
+        text: "healthy".into(),
+    })
+    .unwrap();
+    let bad_events = wait_events(&core, bad_receipt.task_id, 3);
+    let good_events = wait_events(&core, good_receipt.task_id, 2);
+    assert!(bad_events[1].text.contains("[unparsed output]"));
+    assert!(bad_events[1].truncated);
+    assert!(bad_events[2].truncated);
+    assert!(bad_events[2].text.len() <= MAX_EVENT_BYTES);
+    assert_eq!(good_events[1].text, "healthy");
+    assert!(!good_events[1].truncated);
+    assert!(bad_events.iter().all(|e| !e.text.contains('\0')));
+}

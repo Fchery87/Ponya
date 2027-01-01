@@ -2,7 +2,7 @@
 //! Dispatch, streaming, control, usage and retention extend this same handle
 //! in later tickets.
 
-use crate::adapter::{Adapter, AgentHandle, ConnectTarget};
+use crate::adapter::{Adapter, AgentHandle, ConnectTarget, Observation};
 use crate::api::{BoxFuture, CoreApi, CoreEvent, Error, Subscription, Target};
 use crate::model::{
     AppliedHistoryChange, Binding, Capabilities, Conflict, Delivery, EffectiveSelection, Event,
@@ -17,7 +17,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -60,6 +60,12 @@ pub(crate) struct CoreInner {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) handles: Mutex<HashMap<(TaskId, TurnId), Arc<dyn AgentHandle>>>,
     pub(crate) submissions: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    pub(crate) subscribers: Mutex<Vec<Subscriber>>,
+}
+
+pub(crate) struct Subscriber {
+    task: Option<TaskId>,
+    sender: mpsc::SyncSender<CoreEvent>,
 }
 
 #[derive(Clone)]
@@ -103,6 +109,7 @@ impl Core {
                 clock,
                 handles: Mutex::new(HashMap::new()),
                 submissions: Mutex::new(HashMap::new()),
+                subscribers: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -568,11 +575,14 @@ impl Core {
                     .map_err(project_error)?;
                     Ok(())
                 })?;
+                let worker_handle = connected.handle.clone();
                 self.inner
                     .handles
                     .lock()
                     .map_err(|_| Error::Store("handle map poisoned".into()))?
                     .insert((task_id, turn_id), connected.handle);
+                self.spawn_worker(task_id, turn_id, adapter, worker_handle);
+                self.publish(CoreEvent::TaskChanged(task_id));
             }
             Delivery::DefinitelyFailed | Delivery::Uncertain => {
                 connected.handle.close();
@@ -586,6 +596,202 @@ impl Core {
             delivery,
             conflicts,
         })
+    }
+
+    pub(crate) fn publish(&self, event: CoreEvent) {
+        let Ok(mut subscribers) = self.inner.subscribers.lock() else {
+            return;
+        };
+        subscribers.retain(|subscriber| subscriber.sender.try_send(event.clone()).is_ok());
+    }
+
+    pub(crate) fn publish_event(&self, task_id: TaskId, event: &Event) {
+        let Ok(subscribers) = self.inner.subscribers.lock() else {
+            return;
+        };
+        for subscriber in subscribers.iter() {
+            if subscriber.task.is_some_and(|task| task != task_id) {
+                continue;
+            }
+            if let Err(mpsc::TrySendError::Full(_)) =
+                subscriber.sender.try_send(CoreEvent::Event(event.clone()))
+            {
+                let _ = subscriber.sender.try_send(CoreEvent::Resync);
+            }
+        }
+    }
+
+    fn spawn_worker(
+        &self,
+        task_id: TaskId,
+        turn_id: TurnId,
+        adapter: Arc<dyn Adapter>,
+        handle: Arc<dyn AgentHandle>,
+    ) {
+        let core = self.clone();
+        std::thread::spawn(move || {
+            let mut live = false;
+            for observation in adapter.observe(handle.clone()) {
+                match observation {
+                    Observation::ReplayBoundary => {
+                        live = true;
+                        continue;
+                    }
+                    _ if !live => continue,
+                    other => {
+                        let stop = matches!(other, Observation::Terminal { .. });
+                        let _ = core.apply_observation(task_id, turn_id, other);
+                        if stop {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Ok(mut handles) = core.inner.handles.lock() {
+                handles.remove(&(task_id, turn_id));
+            }
+        });
+    }
+
+    pub(crate) fn apply_observation(
+        &self,
+        task_id: TaskId,
+        turn_id: TurnId,
+        observation: Observation,
+    ) -> Result<(), Error> {
+        let now = self.now_ms();
+        let mut store = self.lock_store()?;
+        let (_, revision) = store.read(|_| Ok(()))?;
+        let mut changed_event: Option<Event> = None;
+        store.commit(revision, |tx| {
+            let turn = fetch_turn(tx, turn_id)?;
+            if turn.task_id != task_id { return Err(Error::Missing); }
+            if turn.state.is_terminal() { return Ok(()); }
+            match observation {
+                Observation::Output { source, text } => {
+                    let clean = sanitize_event(&text);
+                    let source_name = match source { crate::model::Source::Stdout => "stdout", crate::model::Source::Stderr => "stderr", crate::model::Source::Acp => "acp", crate::model::Source::Core => "core", crate::model::Source::User => "user" };
+                    let seq = append_event_tx(tx, task_id, turn_id, now, source_name, "output", &clean.text, clean.truncated)?;
+                    let summary = sanitize_summary(&clean.text).text;
+                    tx.execute("UPDATE turns SET current = ?1, current_origin_seq = ?2, current_origin_at = ?3, last_live_at = ?4, elapsed_ms = CASE WHEN ?4 > started_at THEN ?4 - started_at ELSE 0 END WHERE id = ?5", params![summary, seq, now, now, turn_id.get()]).map_err(project_error)?;
+                    changed_event = fetch_event(tx, task_id, seq).ok();
+                }
+                Observation::Tool { name, text } => {
+                    let name = crate::sanitize::sanitize_tool_name(&name);
+                    let clean = sanitize_event(&format!("{} {}", name.text, text));
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "tool", &clean.text, clean.truncated)?;
+                    let summary = sanitize_summary(&clean.text).text;
+                    tx.execute("UPDATE turns SET current = ?1, current_origin_seq = ?2, current_origin_at = ?3, last_live_at = ?4, elapsed_ms = CASE WHEN ?4 > started_at THEN ?4 - started_at ELSE 0 END WHERE id = ?5", params![summary, seq, now, now, turn_id.get()]).map_err(project_error)?;
+                    changed_event = fetch_event(tx, task_id, seq).ok();
+                }
+                Observation::Activity { text } => {
+                    let clean = sanitize_summary(&text);
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "core", "state", &clean.text, clean.truncated)?;
+                    tx.execute("UPDATE turns SET current = ?1, current_origin_seq = ?2, current_origin_at = ?3, last_live_at = ?4, elapsed_ms = CASE WHEN ?4 > started_at THEN ?4 - started_at ELSE 0 END WHERE id = ?5", params![clean.text, seq, now, now, turn_id.get()]).map_err(project_error)?;
+                    changed_event = fetch_event(tx, task_id, seq).ok();
+                }
+                Observation::Diagnostic { text, truncated } => {
+                    let clean = sanitize_event(&text);
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "diagnostic", &clean.text, truncated || clean.truncated)?;
+                    changed_event = fetch_event(tx, task_id, seq).ok();
+                }
+                Observation::Malformed { text } => {
+                    let clean = sanitize_event(&format!("[unparsed output] {text}"));
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "diagnostic", &clean.text, true)?;
+                    changed_event = fetch_event(tx, task_id, seq).ok();
+                }
+                Observation::ContactLost { reason } => {
+                    let clean = sanitize_summary(&reason);
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "diagnostic", &clean.text, clean.truncated)?;
+                    tx.execute("UPDATE turns SET state = 'unknown', partial = 1, elapsed_ms = CASE WHEN last_live_at > started_at THEN last_live_at - started_at ELSE 0 END WHERE id = ?1", params![turn_id.get()]).map_err(project_error)?;
+                    changed_event = fetch_event(tx, task_id, seq).ok();
+                }
+                Observation::ReplayBoundary => {}
+                _ => {}
+            }
+            Ok(())
+        })?;
+        drop(store);
+        if let Some(event) = changed_event {
+            self.publish_event(task_id, &event);
+            self.publish(CoreEvent::TaskChanged(task_id));
+        }
+        Ok(())
+    }
+
+    pub fn history_sync(&self, task: TaskId, after: i64, limit: u16) -> Result<HistoryPage, Error> {
+        if after < 0 || limit == 0 || limit > 500 {
+            return Err(Error::Invalid(
+                "history cursor or page size is invalid".into(),
+            ));
+        }
+        let store = self.lock_store()?;
+        store.read(|conn| {
+            let omitted_through: i64 = conn.query_row("SELECT omitted_through FROM tasks WHERE id = ?1", params![task.get()], |row| row.get(0)).map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Error::Missing,
+                other => project_error(other),
+            })?;
+            let mut statement = conn.prepare("SELECT task_id, seq, turn_id, at, source, kind, text, truncated FROM events WHERE task_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3").map_err(project_error)?;
+            let rows = statement.query_map(params![task.get(), after, i64::from(limit) + 1], event_from_row).map_err(project_error)?;
+            let mut events: Vec<Event> = rows.collect::<Result<Vec<_>, _>>().map_err(project_error)?;
+            let has_more = events.len() > usize::from(limit);
+            events.truncate(usize::from(limit));
+            let next_after = events.last().map(|e| e.seq).unwrap_or(after);
+            Ok(HistoryPage { events, omitted_through, next_after, has_more })
+        }).map(|(page, _)| page)
+    }
+
+    pub fn subscribe_sync(
+        &self,
+        task: Option<TaskId>,
+        after: BTreeMap<TaskId, i64>,
+    ) -> Result<Subscription, Error> {
+        let (sender, receiver) = mpsc::sync_channel(512);
+        {
+            let mut subscribers = self
+                .inner
+                .subscribers
+                .lock()
+                .map_err(|_| Error::Store("subscriber lock poisoned".into()))?;
+            subscribers.push(Subscriber {
+                task,
+                sender: sender.clone(),
+            });
+        }
+        let store = self.lock_store()?;
+        let (catch_up, omitted) = store.read(|conn| {
+            let tasks: Vec<TaskId> = if let Some(task) = task {
+                let exists: Option<i64> = conn.query_row("SELECT id FROM tasks WHERE id = ?1", params![task.get()], |r| r.get(0)).optional().map_err(project_error)?;
+                if exists.is_none() { return Err(Error::Missing); }
+                vec![task]
+            } else {
+                let mut stmt = conn.prepare("SELECT id FROM tasks ORDER BY id").map_err(project_error)?;
+                let ids = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(project_error)?;
+                let mut tasks = Vec::new();
+                for id in ids {
+                    let raw = id.map_err(project_error)?;
+                    tasks.push(TaskId::new(raw).map_err(|_| Error::Store("invalid task id".into()))?);
+                }
+                tasks
+            };
+            let mut events = Vec::new();
+            let mut omitted = BTreeMap::new();
+            for id in tasks {
+                let omitted_through: i64 = conn.query_row("SELECT omitted_through FROM tasks WHERE id = ?1", params![id.get()], |row| row.get(0)).map_err(project_error)?;
+                omitted.insert(id, omitted_through);
+                let cursor = after.get(&id).copied().unwrap_or(0).max(omitted_through);
+                let mut stmt = conn.prepare("SELECT task_id, seq, turn_id, at, source, kind, text, truncated FROM events WHERE task_id = ?1 AND seq > ?2 ORDER BY seq LIMIT 500").map_err(project_error)?;
+                let rows = stmt.query_map(params![id.get(), cursor], event_from_row).map_err(project_error)?;
+                events.extend(rows.collect::<Result<Vec<_>, _>>().map_err(project_error)?);
+            }
+            Ok((events, omitted))
+        })?.0;
+        for event in catch_up {
+            if sender.try_send(CoreEvent::Event(event)).is_err() {
+                break;
+            }
+        }
+        Ok(Subscription { receiver, omitted })
     }
 
     fn record_dispatch_failure(
@@ -989,6 +1195,45 @@ pub(crate) fn fetch_usage(conn: &Connection, task: TaskId) -> Result<Vec<Usage>,
     rows.collect::<Result<Vec<_>, _>>().map_err(project_error)
 }
 
+fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
+    let task_id = TaskId::new(row.get(0)?).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let turn_id = TurnId::new(row.get(2)?).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let source: String = row.get(4)?;
+    let kind: String = row.get(5)?;
+    let truncated: i64 = row.get(7)?;
+    Ok(Event {
+        task_id,
+        seq: row.get(1)?,
+        turn_id,
+        at: row.get(3)?,
+        source: match source.as_str() {
+            "core" => crate::model::Source::Core,
+            "user" => crate::model::Source::User,
+            "acp" => crate::model::Source::Acp,
+            "stdout" => crate::model::Source::Stdout,
+            "stderr" => crate::model::Source::Stderr,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        kind: match kind.as_str() {
+            "prompt" => crate::model::EventKind::Prompt,
+            "output" => crate::model::EventKind::Output,
+            "tool" => crate::model::EventKind::Tool,
+            "request" => crate::model::EventKind::Request,
+            "usage" => crate::model::EventKind::Usage,
+            "state" => crate::model::EventKind::State,
+            "diagnostic" => crate::model::EventKind::Diagnostic,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        text: row.get(6)?,
+        truncated: truncated != 0,
+    })
+}
+
+fn fetch_event(conn: &Connection, task: TaskId, seq: i64) -> Result<Event, Error> {
+    conn.query_row("SELECT task_id, seq, turn_id, at, source, kind, text, truncated FROM events WHERE task_id = ?1 AND seq = ?2", params![task.get(), seq], event_from_row)
+        .map_err(|error| match error { rusqlite::Error::QueryReturnedNoRows => Error::Missing, other => project_error(other) })
+}
+
 pub(crate) fn derive_title(explicit: Option<&str>, prompt: &str) -> String {
     let raw = explicit.unwrap_or_else(|| prompt.lines().next().unwrap_or(""));
     let sanitized = sanitize_summary(raw);
@@ -1172,18 +1417,18 @@ impl CoreApi for Core {
     }
     fn history(
         &self,
-        _task: TaskId,
-        _after: i64,
-        _limit: u16,
+        task: TaskId,
+        after: i64,
+        limit: u16,
     ) -> BoxFuture<'_, Result<HistoryPage, Error>> {
-        unavailable()
+        Box::pin(async move { self.history_sync(task, after, limit) })
     }
     fn subscribe(
         &self,
-        _task: Option<TaskId>,
-        _after: BTreeMap<TaskId, i64>,
+        task: Option<TaskId>,
+        after: BTreeMap<TaskId, i64>,
     ) -> BoxFuture<'_, Result<Subscription, Error>> {
-        unavailable()
+        Box::pin(async move { self.subscribe_sync(task, after) })
     }
     fn stop(&self, _task: TaskId, _turn: TurnId) -> BoxFuture<'_, Result<Turn, Error>> {
         unavailable()
