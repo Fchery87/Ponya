@@ -291,7 +291,16 @@ impl Core {
         let dir = std::fs::canonicalize(&task.dir).map_err(|_| {
             Error::ResumeUnavailable("the original working directory is unavailable".into())
         })?;
-        resolve_executable(&preset.executable, &dir)?;
+        validate_trusted_preset(&preset)?;
+        let resolved_executable = resolve_executable(&preset.executable, &dir)?;
+        if binding.args != preset.args
+            || (binding.executable != preset.executable
+                && binding.executable != resolved_executable)
+        {
+            return Err(Error::ResumeUnavailable(
+                "the launch configuration no longer matches the recorded binding".into(),
+            ));
+        }
         let adapter = self.adapter(preset.adapter.as_str())?;
         let capabilities = adapter.probe(&preset, &dir, Some(&binding))?;
         if !capabilities.supports_resume || !capabilities.existing_session_only {
