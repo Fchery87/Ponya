@@ -45,6 +45,10 @@ fn apply_view(
     data.set_can_stop(view.can_stop);
     data.set_new_output(view.new_output);
     data.set_can_reconcile(view.can_reconcile);
+    data.set_privacy_open(view.privacy_open);
+    data.set_privacy_title(view.privacy_title.clone().into());
+    data.set_privacy_summary(view.privacy_summary.clone().into());
+    data.set_privacy_can_confirm(view.privacy_can_confirm);
     data.set_overview(view.overview.clone().into());
     data.set_filter(view.filter.clone().into());
     data.set_empty_title(view.empty_title.clone().into());
@@ -182,6 +186,45 @@ fn run_core(core: Core) -> Result<(), Error> {
         let messages = messages.clone();
         ui.global::<Logic>().on_reconcile(move || {
             let _ = controller.borrow_mut().reconcile();
+            if let Some(ui) = weak.upgrade() {
+                let view = controller.borrow_mut().view();
+                apply_view(&ui, &view, &sessions, &messages);
+            }
+        });
+    }
+    {
+        let controller = controller.clone();
+        let weak = ui.as_weak();
+        let sessions = sessions.clone();
+        let messages = messages.clone();
+        ui.global::<Logic>().on_open_privacy(move || {
+            let _ = controller.borrow_mut().open_privacy();
+            if let Some(ui) = weak.upgrade() {
+                let view = controller.borrow_mut().view();
+                apply_view(&ui, &view, &sessions, &messages);
+            }
+        });
+    }
+    {
+        let controller = controller.clone();
+        let weak = ui.as_weak();
+        let sessions = sessions.clone();
+        let messages = messages.clone();
+        ui.global::<Logic>().on_confirm_privacy(move || {
+            let _ = controller.borrow_mut().confirm_privacy();
+            if let Some(ui) = weak.upgrade() {
+                let view = controller.borrow_mut().view();
+                apply_view(&ui, &view, &sessions, &messages);
+            }
+        });
+    }
+    {
+        let controller = controller.clone();
+        let weak = ui.as_weak();
+        let sessions = sessions.clone();
+        let messages = messages.clone();
+        ui.global::<Logic>().on_cancel_privacy(move || {
+            controller.borrow_mut().cancel_privacy();
             if let Some(ui) = weak.upgrade() {
                 let view = controller.borrow_mut().view();
                 apply_view(&ui, &view, &sessions, &messages);
