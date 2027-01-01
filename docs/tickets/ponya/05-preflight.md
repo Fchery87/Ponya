@@ -15,9 +15,12 @@ Prepare a project launch through a fake adapter and expose actionable errors bef
 
 ## Done when
 
-- [ ] AC-2: Given an empty or whitespace-only prompt, when I launch, then the launch is rejected with a visible error and no task or subprocess is created.
-- [ ] AC-3: Given a working directory that does not exist or is not a directory, when I launch, then the launch is rejected with a visible error and no task or subprocess is created.
-- [ ] AC-4: Given a preset whose binary is missing from PATH, when I launch, then a visible error names the missing binary, no subprocess is started, and other running tasks are unaffected.
+- [x] AC-2: Given an empty or whitespace-only prompt, when I launch, then the launch is rejected with a visible error and no task or subprocess is created.
+  - verified: `tests/dispatch.rs::empty_prompt_is_rejected_before_any_task_or_process` and desktop `blank_prompt_is_rejected_visibly_without_a_task` confirm visible error, retained draft, zero tasks and zero spawns.
+- [x] AC-3: Given a working directory that does not exist or is not a directory, when I launch, then the launch is rejected with a visible error and no task or subprocess is created.
+  - verified: `preflight_rejects_bad_directories_missing_binaries_and_permission_overrides` and desktop `missing_directory_is_rejected_before_a_task_is_created_and_keeps_the_draft` confirm the visible directory error, retained draft and zero tasks/processes.
+- [x] AC-4: Given a preset whose binary is missing from PATH, when I launch, then a visible error names the missing binary, no subprocess is started, and other running tasks are unaffected.
+  - verified: `preflight_rejects_bad_directories_missing_binaries_and_permission_overrides` exercises `BinaryMissing` before any adapter probe/connect with zero spawns; desktop `missing_executable_is_named_and_preserves_the_draft` checks the named binary, retained draft and zero tasks; other task workers stay isolated per `two_streams_keep_order_and_stay_isolated_when_one_closes`.
 - [x] Reject empty sends, invalid paths and missing binaries before any spawn. Count spawns, tasks and prompts. Reject project configuration, unsafe PATH entries, unsupported arguments, permission overrides and unknown transports.
   - verified: `preflight_rejects_bad_directories_missing_binaries_and_permission_overrides`, `user_preset_file_rejects_permission_overrides_and_relative_config_is_trusted_only` and `no_external_preset_file_is_read_from_a_project_workspace`; no adapter connect occurred in preflight.
 - [x] Exercise model-dependent effort, defaults, version changes, expired authentication and unverified policy. Preview conflicts by canonical directory; the probe sends zero prompts.

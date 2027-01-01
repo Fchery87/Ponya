@@ -180,7 +180,13 @@ impl Adapter for CheckAdapter {
         self.cancels.fetch_add(1, Ordering::SeqCst);
         ControlResult::Requested
     }
-    fn check(&self, _preset: &Preset, _binding: &Binding, _turn: &Turn) -> CheckResult {
+    fn check(
+        &self,
+        _preset: &Preset,
+        _binding: &Binding,
+        _dir: &Path,
+        _turn: &Turn,
+    ) -> CheckResult {
         self.checks.fetch_add(1, Ordering::SeqCst);
         self.check.lock().unwrap().clone()
     }

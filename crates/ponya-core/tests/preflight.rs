@@ -151,7 +151,13 @@ impl Adapter for CountingAdapter {
     fn cancel(&self, _handle: &Arc<dyn AgentHandle>, _turn: &Turn) -> ControlResult {
         ControlResult::Requested
     }
-    fn check(&self, _preset: &Preset, _binding: &Binding, _turn: &Turn) -> CheckResult {
+    fn check(
+        &self,
+        _preset: &Preset,
+        _binding: &Binding,
+        _dir: &Path,
+        _turn: &Turn,
+    ) -> CheckResult {
         CheckResult::Inconclusive
     }
 }
@@ -231,6 +237,12 @@ fn preflight_prefills_project_directory_and_warns_without_blocking_conflicts() {
         )
         .unwrap();
     assert_eq!(prepared.dir, fs::canonicalize(&project_dir).unwrap());
+    assert_eq!(
+        prepared.resolved_executable,
+        fs::canonicalize("/bin/true")
+            .unwrap_or_else(|_| fs::canonicalize("/usr/bin/true").unwrap()),
+        "preflight carries the resolved binary so adapters never re-search PATH"
+    );
     assert_eq!(prepared.conflicts.len(), 1);
     assert_eq!(prepared.conflicts[0].task_id, active);
     assert_eq!(prepared.conflicts[0].state, TurnState::Running);
@@ -438,7 +450,9 @@ fn user_preset_file_rejects_permission_overrides_and_relative_config_is_trusted_
     assert!(diagnostics
         .iter()
         .any(|d| d.contains("permission override")));
-    assert!(diagnostics.iter().any(|d| d.contains("one-shot prompt")));
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.contains("prompt flags") && d.contains("stdin")));
     assert!(diagnostics.iter().any(|d| d.contains("effort requires")));
     let missing = load_presets_file(&temp.root.join("absent.json")).unwrap();
     assert!(missing.0.is_empty() && missing.1.is_empty());

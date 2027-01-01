@@ -210,7 +210,13 @@ impl Adapter for DemoAdapter {
     fn cancel(&self, handle: &Arc<dyn AgentHandle>, turn: &Turn) -> ControlResult {
         handle.cancel(turn.id)
     }
-    fn check(&self, _preset: &Preset, _binding: &Binding, _turn: &Turn) -> CheckResult {
+    fn check(
+        &self,
+        _preset: &Preset,
+        _binding: &Binding,
+        _dir: &Path,
+        _turn: &Turn,
+    ) -> CheckResult {
         self.checks.fetch_add(1, Ordering::SeqCst);
         CheckResult::Inconclusive
     }

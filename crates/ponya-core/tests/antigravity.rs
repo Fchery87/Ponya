@@ -266,7 +266,7 @@ fn antigravity_thought_level_denial_and_missing_usage_are_preserved() {
 #[test]
 fn antigravity_and_opencode_are_both_registered_by_default() {
     let temp = Temp::new();
-    let core = Core::open_sync(&temp.root.join("default-state")).unwrap();
+    let core = Core::open_sync_with_config(&temp.root.join("default-state"), None).unwrap();
     let presets = core.presets_sync().unwrap();
     assert!(presets.presets.iter().any(|p| p.id == "opencode"));
     assert!(presets.presets.iter().any(|p| p.id == "agy"));

@@ -6,17 +6,17 @@ A subfolder may have its own short `AGENTS.md` for local conventions. The neares
 
 ## What this is
 
-Ponya is a personal Linux desktop environment for parallel coding agents. Open on the selected chat, keep its composer available, and surface work that needs attention across projects. Current priority: prove a shared Rust contract, native reading comfort and safe session recovery with fixtures. See the [ticket plan](docs/ponya-plan.md).
+Ponya is a personal Linux desktop environment for parallel coding agents. Open on the selected chat, keep its composer available, and surface work that needs attention across projects. Tickets 01–24 are built with fixture and native Wayland acceptance evidence; live provider turns, manual clipboard/screen-reader checks and release work remain separately gated. See the [ticket plan](docs/ponya-plan.md).
 
 ## Stack
 
-Rust workspace, native Slint UI on Omarchy/Linux, private SQLite state. OpenCode and Antigravity via ACP over stdio with explicit structured CLI presets. Versions and live capability limits are in [the provider matrix](docs/research/agent-capabilities.md). No hosting or frontend server.
+Rust workspace, native Slint UI on Omarchy/Linux, private SQLite state. OpenCode and Antigravity via ACP over stdio with explicit structured CLI presets. Trusted user presets load from `$XDG_CONFIG_HOME/ponya/presets.json` (fallback `~/.config/ponya/presets.json`). Versions and live capability limits are in [the provider matrix](docs/research/agent-capabilities.md). No hosting or frontend server.
 
 ## Map
 
 - [Approved specification](docs/specs/ponya.md) and [implementation tickets](docs/ponya-plan.md) define delivery. [Roadmap](docs/roadmap.md) separates future work.
 - [UX brief](docs/ux/ponya-brief.md) defines scenarios and native performance checks. HTML in `docs/prototypes/ponya/` is for design review only.
-- `crates/ponya-desktop` hosts the native Slint app (`ui/app.slint`, `ui/ponya.svg`, `ui/landscape.svg`). Ticket 04 covers synthetic sessions; core wiring follows in tickets 15–19. Trial notes: [docs/research/slint-trial.md](docs/research/slint-trial.md).
+- `crates/ponya-desktop` hosts the core-backed native Slint app (`ui/app.slint`, `ui/ponya.svg`, `ui/landscape.svg`). `--demo` runs the in-process synthetic adapter; `--demo-ui`/`--trial` preserve the ticket-04 prototype trial. Trial and ticket-24 native observations: [docs/research/slint-trial.md](docs/research/slint-trial.md). Acceptance findings: [security review](docs/research/security-review-2027-01-01.md).
 
 ## Architecture and data
 
@@ -29,12 +29,13 @@ Rust workspace, native Slint UI on Omarchy/Linux, private SQLite state. OpenCode
 
 ## Commands
 
-Ticket 04 adds the native Slint desktop executable; `cargo run --locked -p ponya-desktop -- --demo` opens the synthetic chat workspace and `--trial` runs the accelerated native trial. No live provider turns are used by these checks. No CI is configured. If added, CI runs the same check command.
+The native Slint executable defaults to the real private state store and registered ACP/CLI adapters. `cargo run --locked -p ponya-desktop -- --demo` opens a temporary synthetic core workspace, and `--trial` runs the accelerated prototype trial. No live provider turns are used by these checks. No CI is configured. If added, CI runs the same check command.
 
 | Task | Command |
 |---|---|
 | Fetch dependencies | `cargo fetch --locked` |
-| Run locally (synthetic data) | `cargo run --locked -p ponya-desktop -- --demo` |
+| Run locally (synthetic core workspace) | `cargo run --locked -p ponya-desktop -- --demo` |
+| Run prototype trial | `cargo run --locked -p ponya-desktop -- --trial` |
 | Test (all) | `cargo test --locked --workspace` |
 | Test (one file) | `cargo test --locked -p ponya-core --test contract` |
 | Lint | `cargo clippy --locked --workspace --all-targets -- -D warnings` |
@@ -105,3 +106,6 @@ V1 excludes auto-approval, permission changes, hidden retries, queued or mid-tur
 ## Lessons
 
 Short rules learned the hard way. Newest last. Format: "Do X when Y, because Z. (date, scope: repo or a folder, review: date)". Fold duplicates; promote repeat lessons into Conventions.
+
+- Carry the resolved canonical executable from preflight into adapter spawns and bindings; re-searching PATH at spawn can run a workspace-shadowed binary. (2027-01-01, scope: repo, review: 2027-01-01)
+- Never copy raw malformed protocol bytes into persisted diagnostics; emit a fixed reason and byte count so opaque handles or prompts cannot leak. (2027-01-01, scope: repo, review: 2027-01-01)
