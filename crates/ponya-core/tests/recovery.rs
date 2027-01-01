@@ -157,6 +157,8 @@ impl Adapter for CheckAdapter {
                 session_id: Some(OpaqueId::new(format!("sess-{n}")).unwrap()),
                 session_key: Some(OpaqueId::new(format!("fake:sess-{n}")).unwrap()),
             },
+            selected_model: None,
+            selected_effort: None,
         })
     }
     fn deliver(

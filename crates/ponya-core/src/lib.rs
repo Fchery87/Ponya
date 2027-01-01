@@ -1,5 +1,6 @@
 //! Ponya's local supervisor and its single source of truth for task records.
 
+pub mod acp;
 pub mod adapter;
 pub mod api;
 pub mod core;

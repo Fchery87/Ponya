@@ -505,6 +505,15 @@ impl Core {
             },
         };
         let connected = adapter.connect(connect_target, &selection, &prepared.capabilities)?;
+        let mut prepared = prepared;
+        if let Some(model) = &connected.selected_model {
+            prepared.selection.model = Some(model.clone());
+            prepared.selection.model_is_default = false;
+        }
+        if let Some(effort) = &connected.selected_effort {
+            prepared.selection.effort = Some(effort.clone());
+            prepared.selection.effort_is_default = false;
+        }
         if let Kind::Resume { binding, .. } = &kind {
             if connected.binding.session_id != binding.session_id
                 || connected.binding.session_key != binding.session_key
@@ -668,6 +677,7 @@ impl Core {
             if let Ok(mut handles) = core.inner.handles.lock() {
                 handles.remove(&(task_id, turn_id));
             }
+            handle.close();
         });
     }
 
@@ -761,6 +771,19 @@ impl Core {
                                 final_text = Some(clean.text);
                                 final_seq = Some(seq);
                             }
+                        } else if let Ok(rows) = tx
+                            .prepare("SELECT seq, text FROM events WHERE task_id = ?1 AND turn_id = ?2 AND kind = 'output' ORDER BY seq")
+                            .and_then(|mut statement| {
+                                let mapped = statement.query_map(params![task_id.get(), turn_id.get()], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+                                mapped.collect::<Result<Vec<_>, _>>()
+                            })
+                        {
+                            let output = rows.iter().map(|(_, text)| text.as_str()).collect::<String>();
+                            if !output.trim().is_empty() {
+                                outcome.insert(Evidence::AgentClaim { text: sanitize_summary(&output).text });
+                                final_text = Some(output);
+                                final_seq = rows.last().map(|(seq, _)| *seq);
+                            }
                         }
                         outcome.insert(Evidence::Unverified);
                     } else if state == TurnState::Failed {
@@ -848,6 +871,14 @@ impl Core {
                         tx.execute("UPDATE turns SET last_live_at = ?1, elapsed_ms = CASE WHEN ?1 > started_at THEN ?1 - started_at ELSE 0 END WHERE id = ?2", params![now, turn_id.get()]).map_err(project_error)?;
                         changed_event = fetch_event(tx, task_id, seq).ok();
                     }
+                }
+                Observation::Limitation { text } => {
+                    let clean = sanitize_summary(&text);
+                    let mut outcome = turn.outcome.clone();
+                    outcome.insert(Evidence::Limitation { text: clean.text.clone() });
+                    let seq = append_event_tx(tx, task_id, turn_id, now, "acp", "diagnostic", &clean.text, clean.truncated)?;
+                    tx.execute("UPDATE turns SET evidence_json = ?1, evidence_origin_seq = ?2, evidence_origin_at = ?3, last_live_at = ?4 WHERE id = ?5", params![serde_json::to_string(&outcome).unwrap_or_else(|_| "[]".into()), seq, now, now, turn_id.get()]).map_err(project_error)?;
+                    changed_event = fetch_event(tx, task_id, seq).ok();
                 }
                 Observation::ReplayBoundary => {}
             }

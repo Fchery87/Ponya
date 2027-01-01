@@ -189,6 +189,8 @@ impl Adapter for DemoAdapter {
                 sender: Mutex::new(Some(tx)),
             }),
             binding,
+            selected_model: None,
+            selected_effort: None,
         })
     }
     fn deliver(

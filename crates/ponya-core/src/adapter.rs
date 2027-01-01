@@ -50,6 +50,9 @@ pub enum Observation {
         text: String,
         truncated: bool,
     },
+    Limitation {
+        text: String,
+    },
     Malformed {
         text: String,
     },
@@ -139,6 +142,8 @@ impl ConnectTarget {
 pub struct ConnectResult {
     pub handle: Arc<dyn AgentHandle>,
     pub binding: Binding,
+    pub selected_model: Option<Key>,
+    pub selected_effort: Option<Key>,
 }
 
 /// Low-level connection implemented by each adapter. Ponya's core only calls
